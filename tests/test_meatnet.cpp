@@ -377,7 +377,6 @@ TEST_CASE("node link associates, and pulls the link table once")
 {
     Settings c;
     c.upstream_node = {"BOOSTER001"};
-    c.upstream_push = true;
     Rig r(c);
     Bytes key = p::encode_serial("BOOSTER001");
     hear_node(r.t, "BOOSTER001", 5);
@@ -425,10 +424,11 @@ TEST_CASE("gauge log read replies route back to the phone")
     CHECK(back == 3);
 }
 
-TEST_CASE("the upstream node gets no unsolicited traffic by default")
+TEST_CASE("the upstream node gets no unsolicited traffic with upstream_push off")
 {
     Settings c;
     c.upstream_node = {"G000001CA8"};
+    c.upstream_push = false;
     c.linked_probes = {"04030201"};
     Rig r(c);
     Bytes key = p::encode_serial("G000001CA8");
@@ -506,6 +506,7 @@ TEST_CASE("links to several upstream nodes and drops unticked ones")
     Bytes gauge = p::encode_serial("G000001CA8"), engine = p::encode_serial("E000002067");
     Settings c;
     c.upstream_node = {"G000001CA8", "E000002067"};
+    c.upstream_push = false;                // only the relayed request on the links
     Rig r(c);
     int budget = r.n->link_budget();
     hear_node(r.t, "G000001CA8", 3);

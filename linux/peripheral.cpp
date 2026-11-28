@@ -6,7 +6,8 @@
 namespace linux_unit {
 
 static constexpr const char *APP_PATH = "/org/meatnet";
-static constexpr size_t TX_PER_SERVICE = 12, TXQ_MAX = 240, MAX_INSTANCES = 10;
+// A log read relays thousands of records at once; bluetoothd queues what we emit.
+static constexpr size_t TX_PER_SERVICE = 64, TXQ_MAX = 4096, MAX_INSTANCES = 10;
 
 static const char *kChrXml =
     "<interface name='org.bluez.GattCharacteristic1'>"

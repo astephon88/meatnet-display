@@ -163,8 +163,8 @@ public:
     std::vector<Bytes> upstream_serials() const;
     bool peer_features() const { return cfg.meatnet_peer; }
     // Send our own traffic (status, heartbeats, syncs, link notices,
-    // association) to the upstream node too. Off by default: a Giant Grill
-    // Gauge drops a node that writes to it unprompted.
+    // association) to the upstream node too. A Giant Grill Gauge on firmware
+    // before late 2026 drops a node that writes to it unprompted.
     bool push_upstream() const { return peer_features() && cfg.upstream_push; }
     bool meater_enabled() const { return cfg.meater_bridge; }
     std::map<Bytes, MeaterProbe> meater_selected() const;

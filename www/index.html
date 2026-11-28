@@ -113,7 +113,7 @@ small{color:#9aa0a6}.err{color:#e06666}.ok{color:#5fd873}
 <div class="card">
 <label>Re-advertise probes heard</label>
 <select id="rep" onchange="setCfg({repeat_adverts:this.value})"><option value="all">All probes</option><option value="linked">Only relayed probes</option><option value="off">Off</option></select>
-<div class="chk"><input type="checkbox" id="upush" onchange="setCfg({upstream_push:this.checked})"><label for="upush">Also push status, heartbeats and syncs to the upstream node (off: a Gauge drops nodes that write to it unprompted)</label></div>
+<div class="chk"><input type="checkbox" id="upush" onchange="setCfg({upstream_push:this.checked})"><label for="upush">Also push status, heartbeats and syncs to the upstream node (turn off for a Gauge on firmware before late 2026, which drops nodes that write to it unprompted)</label></div>
 <div class="chk"><input type="checkbox" id="peer" onchange="setCfg({meatnet_peer:this.checked})"><label for="peer">MeatNet node messages (heartbeats, link tables, connect notices)</label></div>
 <div class="row"><div style="flex:1"><label>Connections kept for phones</label><input type="number" id="res" min="0" max="4" onchange="setCfg({inbound_reserve:+this.value})"></div>
 <div style="flex:1"><label>BLE connection limit *</label><input type="number" id="maxc" min="1" max="9" onchange="setCfg({max_conn:+this.value})"></div></div>

@@ -53,8 +53,8 @@ struct Settings {
     std::string repeat_adverts = "all";         // "all", "linked" or "off"
     bool meatnet_peer = true;           // heartbeats, link tables, connect notices
     // Also push our status/heartbeats/syncs and association to the upstream
-    // node (a Gauge drops nodes that do this).
-    bool upstream_push = false;
+    // node (Gauge firmware before late 2026 drops nodes that do this).
+    bool upstream_push = true;
     int max_conn = 4;
     int linked_scan_duty = 20;          // % of the time scanning while links are up
     int inbound_reserve = 1;            // connections kept free for phones
