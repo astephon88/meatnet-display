@@ -127,9 +127,13 @@ void Node::count_via(bool to_node, const Bytes &frame, const Bytes &key)
     snprintf(name, sizeof(name), "0x%02x%s", mt & 0x7F, (mt & 0x80) ? " rsp" : "");
     bool first = !d.count(name);
     d[name]++;
-    if (first && to_node)
-        logf(log, "[route] app reached %s through the Display (0x%s)",
-             key.empty() ? "a node" : protocol::serial10_str(key).c_str(), name + 2);
+    // Flooded requests go to every node, so only an answer names the node.
+    if (!first || key.empty()) return;
+    if (to_node)
+        logf(log, "[route] app reached %s through the Display (0x%s)", protocol::serial10_str(key).c_str(), name + 2);
+    else
+        logf(log, "[route] %s answered the app through the Display (0x%02x)", protocol::serial10_str(key).c_str(),
+             mt & 0x7F);
 }
 
 void Node::send(const Port &port, const Bytes &frame)
@@ -160,7 +164,7 @@ void Node::flood(const Bytes &frame, const std::optional<Port> &origin, bool inb
         for (auto &kl : node_links()) {
             if (!origin || *origin != Port::link(kl.first)) {
                 kl.second->write(frame);
-                if (origin && origin->in) count_via(true, frame, kl.first);
+                if (origin && origin->in) count_via(true, frame);
             }
         }
     }
@@ -797,6 +801,10 @@ void Node::update_adverts(int64_t now)
             if (cfg.meater_direct_adverts) payloads.push_back({meater_direct(addr), true});
         }
     }
+    // The app ignores Display adverts and tracks a node only by its repeated
+    // data, so with no probe to repeat, say so (serial 0) to stay visible.
+    if (payloads.size() == 1)
+        payloads.push_back({protocol::repeat_probe_advert(Bytes(1, '\0') + protocol::ZERO4, 1), false});
     t.set_advertising(payloads, fast);
 }
 
@@ -903,7 +911,7 @@ void Node::on_response(const Port &port, const Frame &f, int64_t now)
     if (fw != fwd.end()) {
         Port to = fw->second.first;
         send(to, f.raw);
-        if (!port.in && to.in) count_via(false, f.raw);
+        if (!port.in && to.in) count_via(false, f.raw, port.key);
         // Log reads (probe 0x04, gauge 0x62) answer with many responses:
         // keep the route open until it goes quiet (FWD_TIMEOUT_MS).
         fw->second.second = now;

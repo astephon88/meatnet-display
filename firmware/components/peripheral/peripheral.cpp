@@ -13,7 +13,7 @@ namespace periph {
 
 static const char *TAG = "periph";
 static constexpr size_t kTxqMax = 240;
-static constexpr int kTxPerService = 12;
+static constexpr int kMbufReserve = 8;     // left for what the links receive
 static const Bytes kFlagsAd("\x02\x01\x06", 3);    // LE General Discoverable, BR/EDR unsupported
 
 static ble_uuid128_t g_uart_svc, g_uart_tx, g_uart_rx;
@@ -113,6 +113,15 @@ int Peripheral::access(uint16_t conn, uint16_t attr, struct ble_gatt_access_ctxt
     return os_mbuf_append(ctxt->om, value.data(), value.size()) == 0 ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
 }
 
+// "interval ms/latency/timeout ms" of a phone's connection.
+static void log_params(const char *what, uint16_t conn)
+{
+    struct ble_gap_conn_desc d;
+    if (ble_gap_conn_find(conn, &d) != 0) return;
+    ESP_LOGI(TAG, "phone %u %s %.1fms/%u/%ums", conn, what, d.conn_itvl * 1.25, d.conn_latency,
+             d.supervision_timeout * 10);
+}
+
 int Peripheral::gap_event(struct ble_gap_event *event, void *)
 {
     Peripheral &p = get();
@@ -124,10 +133,13 @@ int Peripheral::gap_event(struct ble_gap_event *event, void *)
             p.inbound_.insert(c);
             p.mtu_[c] = 23;
             p.pending_mtu_.push_back(c);
+            log_params("connected,", c);
         }
         p.need_adv_ = true;         // advertising stops on a connection
         break;
     case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGI(TAG, "phone %u disconnected (0x%02x)", event->disconnect.conn.conn_handle,
+                 event->disconnect.reason & 0xff);
         p.inbound_.erase(event->disconnect.conn.conn_handle);
         p.mtu_.erase(event->disconnect.conn.conn_handle);
         p.need_adv_ = true;
@@ -135,7 +147,11 @@ int Peripheral::gap_event(struct ble_gap_event *event, void *)
     case BLE_GAP_EVENT_ADV_COMPLETE:
         p.need_adv_ = true;
         break;
+    case BLE_GAP_EVENT_CONN_UPDATE:
+        if (event->conn_update.status == 0) log_params("connection parameters now", event->conn_update.conn_handle);
+        break;
     case BLE_GAP_EVENT_MTU:
+        ESP_LOGI(TAG, "phone %u MTU %u", event->mtu.conn_handle, event->mtu.value);
         p.mtu_[event->mtu.conn_handle] = event->mtu.value;
         break;
     default:
@@ -256,7 +272,7 @@ void Peripheral::advertise()
 
 void Peripheral::service()
 {
-    std::vector<int> mtu_now;
+    std::vector<int> mtu_now, retry;
     bool adv;
     {
         std::lock_guard<std::mutex> g(mu_);
@@ -265,16 +281,21 @@ void Peripheral::service()
         need_adv_ = false;
     }
     // The Combustion app doesn't start the MTU exchange itself; real nodes
-    // do, otherwise larger frames would be truncated.
-    for (int c : mtu_now) ble_gattc_exchange_mtu(c, nullptr, nullptr);
+    // do, otherwise larger frames would be truncated. Retried while the stack
+    // is out of buffers: at 23 every frame over 20 bytes would be skipped.
+    for (int c : mtu_now)
+        if (ble_gattc_exchange_mtu(c, nullptr, nullptr) == BLE_HS_ENOMEM) retry.push_back(c);
+    if (!retry.empty()) {
+        std::lock_guard<std::mutex> g(mu_);
+        pending_mtu_.insert(pending_mtu_.end(), retry.begin(), retry.end());
+    }
     if (adv) advertise();
     drain_tx();
 }
 
 void Peripheral::drain_tx()
 {
-    int sent = 0;
-    while (!txq_.empty() && sent < kTxPerService) {
+    while (!txq_.empty()) {
         Tx &tx = txq_.front();
         for (auto it = tx.to.begin(); it != tx.to.end();) {
             int c = *it;
@@ -293,11 +314,11 @@ void Peripheral::drain_tx()
                 it = tx.to.erase(it);
                 continue;
             }
+            // Stack buffers short (the phone's link is behind): retry next pass.
+            if (os_msys_num_free() < kMbufReserve) return;
             struct os_mbuf *om = ble_hs_mbuf_from_flat(tx.frame.data(), tx.frame.size());
-            if (!om) return;            // stack buffers full: retry next pass
-            ble_gatts_notify_custom(c, g_tx_handle, om);
+            if (!om || ble_gatts_notify_custom(c, g_tx_handle, om) != 0) return;
             it = tx.to.erase(it);
-            sent++;
         }
         txq_.erase(txq_.begin());
     }

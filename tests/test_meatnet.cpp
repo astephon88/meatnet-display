@@ -89,6 +89,21 @@ TEST_CASE("advertising repeats a heard probe")
     CHECK(r.n->probes.at(PROBE).src == "advert");
 }
 
+TEST_CASE("with no probe to repeat, advertising says so")
+{
+    Rig r;
+    r.n->tick(100);
+    REQUIRE(r.t.adv.size() == 2);
+    CHECK(r.t.adv[0].msd[2] == p::PRODUCT_TYPE_DISPLAY);
+    CHECK(r.t.adv[1].msd.size() == 24);
+    CHECK(r.t.adv[1].msd[2] == p::PRODUCT_TYPE_NODE);
+    CHECK(r.t.adv[1].msd.substr(3, 4) == p::ZERO4);
+    CHECK_FALSE(p::parse_probe_advert(r.t.adv[1].msd.substr(2)));
+    hear_probe(r.t);
+    r.n->tick(200);
+    for (auto &a : r.t.adv) CHECK(a.msd.substr(3, 4) != p::ZERO4);
+}
+
 TEST_CASE("links only selected probes")
 {
     Rig r;
@@ -457,11 +472,13 @@ TEST_CASE("the upstream node gets no unsolicited traffic with upstream_push off"
 TEST_CASE("relay counters show the app using the Display route")
 {
     Settings c;
-    c.upstream_node = {"G000001CA8"};
+    c.upstream_node = {"E000002067", "G000001CA8"};
     Rig r(c, false);
     Bytes key = p::encode_serial("G000001CA8");
+    hear_node(r.t, "E000002067", 6);
     hear_node(r.t, "G000001CA8", 3);
     r.n->tick(0);
+    r.t.link(p::encode_serial("E000002067")).state_ = "ready";
     auto &up = r.t.link(key);
     up.state_ = "ready";
     r.n->service(0);
@@ -471,10 +488,14 @@ TEST_CASE("relay counters show the app using the Display route")
     r.n->service(10);
     up.rx["uart"] = {p::build_response(0x62, 42, true, "x", 43)};
     r.n->service(20);
-    CHECK(r.n->via["app_to_node"] == std::map<std::string, int>{{"0x62", 1}});
+    // The request is flooded to both nodes; only the Gauge's answer names it.
+    CHECK(r.n->via["app_to_node"] == std::map<std::string, int>{{"0x62", 2}});
     CHECK(r.n->via["node_to_app"] == std::map<std::string, int>{{"0x60", 1}, {"0x62 rsp", 1}});
     CHECK(std::any_of(r.logs.begin(), r.logs.end(), [](const std::string &m) {
-        return m.find("app reached G000001CA8 through the Display (0x62)") != std::string::npos;
+        return m.find("G000001CA8 answered the app through the Display (0x62)") != std::string::npos;
+    }));
+    CHECK(std::none_of(r.logs.begin(), r.logs.end(), [](const std::string &m) {
+        return m.find("app reached E000002067") != std::string::npos;
     }));
 }
 

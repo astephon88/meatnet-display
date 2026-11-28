@@ -271,7 +271,11 @@ static void node_task(void *)
             pm.tick(core::ticks_ms());
             publish(node, *t, pm);
         }
-        vTaskDelay(pdMS_TO_TICKS(100));
+        // A log read relays far more than one pass can send: drain in between.
+        for (int i = 0; i < 5; i++) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+            periph::Peripheral::get().service();
+        }
     }
 }
 

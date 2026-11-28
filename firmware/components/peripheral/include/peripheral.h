@@ -61,7 +61,7 @@ private:
     std::mutex mu_;                     // state the NimBLE host task touches
     std::set<int> inbound_;
     std::vector<std::pair<int, Bytes>> rx_;
-    std::vector<int> pending_mtu_;
+    std::vector<int> pending_mtu_;      // MTU exchange still to send
     std::map<int, int> mtu_;            // conn -> ATT MTU
     bool need_adv_ = true;
 
