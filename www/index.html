@@ -33,7 +33,7 @@ small{color:#9aa0a6}.err{color:#e06666}.ok{color:#5fd873}
 <div class="card"><div class="grid">
 <b>Power</b><span><span id="pwr">--</span> <button type="button" class="sec sm" id="pwrbtn" onclick="togglePower()">Standby</button></span>
 <b>Battery</b><span id="bat">--</span>
-<b>WiFi</b><span id="wifi">--</span>
+<b>Network</b><span id="wifi">--</span>
 <b id="splitlbl" style="display:none">Two-unit</b><span id="split" style="display:none">--</span>
 <b id="heardlbl" style="display:none">Heard</b><span id="heard" style="display:none">--</span>
 <b>Phones / nodes connected</b><span id="inb">--</span>
@@ -43,6 +43,7 @@ small{color:#9aa0a6}.err{color:#e06666}.ok{color:#5fd873}
 <b>Display driver</b><span id="disp">--</span>
 <b>Free heap</b><span id="heap">--</span>
 <b>Uptime</b><span id="up">--</span>
+<b id="fwlbl" style="display:none">Firmware</b><span id="fwver" style="display:none">--</span>
 </div></div>
 
 <h2 class="nofield">Probes</h2>
@@ -97,6 +98,24 @@ small{color:#9aa0a6}.err{color:#e06666}.ok{color:#5fd873}
 <button type="button" class="sec" onclick="saveAp()">Save setup network</button> <small id="apmsg"></small><br>
 <small>The unit opens its setup network <span id="apname">MeatNet-&lt;serial&gt;</span> when no WiFi is set or none can be reached.</small>
 </div>
+
+<div id="ethsec" style="display:none">
+<h2>Ethernet <small>(* = applied after reboot)</small></h2>
+<div class="card">
+<div class="chk"><input type="checkbox" id="ethon" onchange="setCfg({ethernet:this.checked},'emsg')"><label for="ethon">Use Ethernet (W5500) * &mdash; while it has an address, WiFi and the setup network are off</label></div>
+<label>W5500 pins * <small>sck, miso, mosi, cs, int, rst (-1 = not wired)</small></label>
+<input type="text" id="ethpins" onchange="saveEthPins(this.value)">
+<small id="ethst"></small> <small id="emsg"></small>
+</div></div>
+
+<div id="fwsec" style="display:none">
+<h2>Firmware update</h2>
+<div class="card">
+<label>App image <small>(meatnet.bin from a build, or meatnet-esp32s3-app.bin from a release)</small></label>
+<input type="file" id="fwfile" accept=".bin">
+<button type="button" onclick="uploadFw()">Install &amp; restart</button> <small id="fwmsg"></small><br>
+<small>The new firmware boots on trial: if it crashes or finds no network within 5 minutes, the unit goes back to the current one.</small>
+</div></div>
 
 <div id="radio" style="display:none">
 <h2>Radio <small>(* = applied after reboot)</small></h2>
@@ -168,6 +187,7 @@ function renderCfg(){
   $('skeyhint').textContent=cfg.split_key_set?'(a key is set; same on both units)':'(same on both units; none set)';
   $('host').value=cfg.hostname||'';$('ser').value=cfg.serial||'';$('model').value=cfg.dis_model||'';$('fwv').value=cfg.dis_firmware||'';
   var p=cfg.pins||{};$('pins').value=[p.sck,p.mosi,p.dc,p.cs,p.rst,p.bl,p.rotation].join(', ');
+  var e=cfg.eth_pins||{};$('ethon').checked=!!cfg.ethernet;$('ethpins').value=[e.sck,e.miso,e.mosi,e.cs,e.int,e.rst].join(', ');
   if(document.activeElement!=$('ssid'))$('ssid').value=cfg.wifi_ssid||'';
   $('pwhint').textContent=cfg.wifi_password_set?'(a password is saved)':'';
   $('aphint').textContent=cfg.ap_password_set?'(one is saved)':'(none saved: the setup network is open)';
@@ -185,6 +205,24 @@ function savePins(v){
   if(a.length!=7||a.some(isNaN)){$('amsg').className='err';$('amsg').textContent='need 7 numbers';return;}
   var k=['sck','mosi','dc','cs','rst','bl','rotation'],o={};k.forEach(function(n,i){o[n]=a[i];});
   setCfg({pins:o});
+}
+function saveEthPins(v){
+  var a=v.split(',').map(function(x){return parseInt(x,10);});
+  if(a.length!=6||a.some(isNaN)){$('emsg').className='err';$('emsg').textContent='need 6 numbers';return;}
+  var k=['sck','miso','mosi','cs','int','rst'],o={};k.forEach(function(n,i){o[n]=a[i];});
+  setCfg({eth_pins:o},'emsg');
+}
+function uploadFw(){
+  var f=$('fwfile').files[0],m=$('fwmsg');
+  if(!f){m.className='err';m.textContent='choose a file first';return;}
+  if(!confirm('Install '+f.name+' and restart the unit?'))return;
+  var x=new XMLHttpRequest();
+  x.open('POST','/api/ota');
+  x.upload.onprogress=function(ev){if(ev.lengthComputable){m.className='';m.textContent='uploading '+Math.round(ev.loaded*100/ev.total)+'%';}};
+  x.onload=function(){var j;try{j=JSON.parse(x.responseText);}catch(e){j={ok:false,error:'no answer from the unit'};}
+    m.className=j.ok?'ok':'err';m.textContent=j.ok?'installed, restarting... this page reconnects by itself':j.error;};
+  x.onerror=function(){m.className='err';m.textContent='upload failed';};
+  m.className='';m.textContent='uploading...';x.send(f);
 }
 function toggleLink(serial,on){
   var l=(cfg.linked_probes||[]).filter(function(s){return s!=serial;});
@@ -247,7 +285,13 @@ function upd(s){
     $('pwrbtn').textContent=pw.standby?'Wake':'Standby';
     var b=pw.battery;$('bat').textContent=b&&b.present?(b.v.toFixed(2)+' V, about '+b.pct+'%'):'not detected';
   }else{$('pwr').textContent='--';$('pwrbtn').style.display='none';}
-  var w=s.wifi;$('wifi').textContent=w.mode=='ap'?('setup network '+w.ap_ssid+' at '+w.ip):(w.mode=='sta'?(w.ssid+' - '+w.ip):w.mode);
+  var w=s.wifi;$('wifi').textContent=w.mode=='eth'?('Ethernet - '+w.ip+' (WiFi off)'):w.mode=='ap'?('setup network '+w.ap_ssid+' at '+w.ip):(w.mode=='sta'?('WiFi '+w.ssid+' - '+w.ip):w.mode);
+  // Ethernet and firmware updates: the ESP32 units only.
+  $('ethsec').style.display='eth' in s?'':'none';
+  if(s.eth)$('ethst').textContent='link '+(s.eth.link?'up':'down')+(s.eth.ip?', '+s.eth.ip:'');else $('ethst').textContent=cfg.ethernet?'starts after a reboot':'';
+  var fw=s.firmware;['fwlbl','fwver'].forEach(function(i){$(i).style.display=fw?'':'none';});
+  if(fw)$('fwver').textContent=fw.version+(fw.slot?' ('+fw.slot+')':'');
+  $('fwsec').style.display=fw&&fw.ota?'':'none';
   $('inb').textContent=s.inbound+' of '+s.max_conn+' BLE connections';
   $('lnk').innerHTML=s.links.length?s.links.map(function(l){
     var t=esc(l.kind+' '+l.serial+': '+l.state),st=l.stats;

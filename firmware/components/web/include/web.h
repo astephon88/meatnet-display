@@ -8,6 +8,7 @@
 //   POST /api/power    {standby: true|false}
 //   GET  /api/log?since=N  {seq, lines}: log lines after N
 //   POST /api/reboot
+//   POST /api/ota      body: an app image (build/meatnet.bin); {ok, restart?}
 // On the setup network, any other path redirects to the page (captive
 // portal); elsewhere it is a 404.
 #pragma once

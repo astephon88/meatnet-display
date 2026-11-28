@@ -21,10 +21,16 @@ CONFIG_BT_NIMBLE_SECURITY_ENABLE=n
 # --- WiFi + Bluetooth share the radio: software coexistence on.
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y
 
-# --- App size: WiFi + NimBLE need more than the default 1 MB app slot.
-# 4 MB layout so the same build fits plain ESP32 boards too.
+# --- Flash: two 1.9 MB app slots (partitions.csv) for updates over the
+# network; 4 MB so the same build fits plain ESP32 boards too. A new
+# firmware boots on trial and rolls back unless it is marked good.
 CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+# --- Ethernet: W5500 on SPI (Seeed XIAO W5500 adapter).
+CONFIG_ETH_SPI_ETHERNET_W5500=y
 
 # --- C++
 CONFIG_COMPILER_CXX_EXCEPTIONS=n

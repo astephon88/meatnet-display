@@ -10,6 +10,7 @@
 #include "cJSON.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -119,6 +120,48 @@ static esp_err_t wifi_set(httpd_req_t *req)
     cJSON_Delete(upd);
     send_result(req, ok, err, ok ? "restart" : nullptr);
     if (ok) restart_soon();
+    return ESP_OK;
+}
+
+// The body is an app image (build/meatnet.bin): written to the other slot,
+// which boots next, on trial (see app_main).
+static esp_err_t ota(httpd_req_t *req)
+{
+    const esp_partition_t *part = esp_ota_get_next_update_partition(nullptr);
+    if (!part) return send_result(req, false, "this firmware's partition table has no update slot");
+    if (req->content_len == 0 || req->content_len > part->size)
+        return send_result(req, false, "expected an app image of at most " + std::to_string(part->size) + " bytes");
+    esp_ota_handle_t h;
+    esp_err_t err = esp_ota_begin(part, OTA_WITH_SEQUENTIAL_WRITES, &h);
+    if (err != ESP_OK) return send_result(req, false, std::string("update failed: ") + esp_err_to_name(err));
+    ESP_LOGI(TAG, "firmware upload: %u bytes to %s", (unsigned)req->content_len, part->label);
+    std::vector<char> buf(4096);
+    size_t got = 0;
+    int timeouts = 0;
+    while (got < req->content_len && err == ESP_OK) {
+        int n = httpd_req_recv(req, buf.data(), std::min(buf.size(), req->content_len - got));
+        if (n == HTTPD_SOCK_ERR_TIMEOUT && ++timeouts < 3) continue;
+        if (n <= 0) {
+            esp_ota_abort(h);
+            ESP_LOGW(TAG, "firmware upload stopped after %u bytes", (unsigned)got);
+            return ESP_FAIL;            // the connection is gone: no reply
+        }
+        timeouts = 0;
+        err = esp_ota_write(h, buf.data(), n);
+        got += n;
+    }
+    if (err == ESP_OK) err = esp_ota_end(h);      // checks the image
+    else esp_ota_abort(h);
+    if (err == ESP_OK) err = esp_ota_set_boot_partition(part);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "firmware upload rejected: %s", esp_err_to_name(err));
+        return send_result(req, false, err == ESP_ERR_OTA_VALIDATE_FAILED
+                                           ? "not a valid app image for this chip"
+                                           : std::string("update failed: ") + esp_err_to_name(err));
+    }
+    ESP_LOGI(TAG, "firmware written; restarting");
+    send_result(req, true, "", "restart");
+    restart_soon();
     return ESP_OK;
 }
 
@@ -281,6 +324,7 @@ void start(Handlers h, uint32_t setup_ip)
         {"/api/power", HTTP_POST, power, nullptr},
         {"/api/log", HTTP_GET, log_lines, nullptr},
         {"/api/reboot", HTTP_POST, reboot, nullptr},
+        {"/api/ota", HTTP_POST, ota, nullptr},
     };
     for (const auto &u : uris) httpd_register_uri_handler(server, &u);
     httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, not_found);

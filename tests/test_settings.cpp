@@ -78,3 +78,29 @@ TEST_CASE("settings: apply_config validates, normalises and flags reboots")
     CHECK(s.meater_probes[0].addr == "AA:BB:CC:DD:EE:FF");
     CHECK(s.meater_probes[0].id == 3);
 }
+
+TEST_CASE("settings: Ethernet switch and pins")
+{
+    core::Settings s;
+    CHECK_FALSE(s.ethernet);
+    CHECK(s.eth_pins.irq == 10);
+    std::string err;
+    bool reboot = false;
+    REQUIRE(apply(s, R"({"ethernet": true, "eth_pins": {"int": -1, "mhz": 10}})", err, reboot));
+    CHECK(reboot);
+    CHECK(s.ethernet);
+    CHECK(s.eth_pins.irq == -1);
+    CHECK(s.eth_pins.mhz == 10);
+    CHECK(s.eth_pins.cs == 2);                  // others keep their defaults
+    CHECK_FALSE(apply(s, R"({"eth_pins": {"spi": 1}})", err, reboot));
+    CHECK(err.find("spi") == 0);
+    CHECK(s.eth_pins.spi == 3);
+
+    cJSON *full = core::settings_to_json(s, true);
+    core::Settings t;
+    core::merge_settings(t, full);
+    cJSON_Delete(full);
+    CHECK(t.ethernet);
+    CHECK(t.eth_pins.irq == -1);
+    CHECK(t.eth_pins.mhz == 10);
+}

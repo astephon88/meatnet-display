@@ -1,5 +1,6 @@
 // WiFi: joins the saved network; with none set (or none reachable) opens the
-// setup network, whose captive portal leads to the web page.
+// setup network, whose captive portal leads to the web page. Off while
+// Ethernet has an address (suspend).
 #include "wifi.h"
 
 #include <atomic>
@@ -33,6 +34,7 @@ static char g_setup_ap[33] = "";       // setup network's SSID while it is up
 static esp_timer_handle_t g_ap_timer;
 static esp_timer_handle_t g_retry_timer;
 static std::atomic<int> g_ap_clients{0};
+static std::atomic<bool> g_suspended{false};   // off while Ethernet has an address
 static esp_netif_ip_info_t g_ap_ip;    // the setup network's address (192.168.4.1)
 static std::string g_serial, g_hostname;
 
@@ -57,7 +59,7 @@ static std::string get_net(const char *src)
 // portal).
 static void setup_ap_start(void * = nullptr)
 {
-    if (!get_net(g_setup_ap).empty()) return;
+    if (g_suspended || !get_net(g_setup_ap).empty()) return;
     std::string ssid = "MeatNet-" + g_serial;
     std::string pw = settings::get().ap_password;
     wifi_config_t ap;
@@ -90,6 +92,7 @@ static void setup_ap_stop()
 
 static void sta_retry(void *)
 {
+    if (g_suspended) return;
     if (g_ap_clients > 0)
         esp_timer_start_once(g_retry_timer, kSetupRetryMs * 1000);   // a phone is setting us up
     else
@@ -101,10 +104,12 @@ static void mdns_start();
 static void wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
-        if (!settings::get().wifi_ssid.empty()) esp_wifi_connect();
+        if (!g_suspended && !settings::get().wifi_ssid.empty()) esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         set_net(g_ip, sizeof(g_ip), "");
-        if (get_net(g_setup_ap).empty()) {
+        if (g_suspended) {
+            // stopped for Ethernet: no retries
+        } else if (get_net(g_setup_ap).empty()) {
             ESP_LOGW(TAG, "WiFi disconnected, retrying");
             esp_wifi_connect();
         } else if (!esp_timer_is_active(g_retry_timer)) {
@@ -207,6 +212,26 @@ void start(const std::string &serial, const core::Settings &s)
     esp_err_t cx = esp_coex_preference_set(pref);
 #pragma GCC diagnostic pop
     ESP_LOGI(TAG, "coexistence preference %s: %s", s.coex.c_str(), esp_err_to_name(cx));
+}
+
+void suspend(bool on)
+{
+    if (on == g_suspended) return;
+    g_suspended = on;
+    if (on) {
+        esp_timer_stop(g_ap_timer);
+        esp_timer_stop(g_retry_timer);
+        setup_ap_stop();
+        esp_wifi_stop();
+        set_net(g_ip, sizeof(g_ip), "");
+        ESP_LOGI(TAG, "WiFi off while Ethernet has an address");
+        mdns_start();
+        return;
+    }
+    ESP_LOGI(TAG, "WiFi back on (no Ethernet address)");
+    esp_wifi_start();               // STA_START joins the saved network
+    if (settings::get().wifi_ssid.empty()) setup_ap_start();
+    else esp_timer_start_once(g_ap_timer, kSetupApAfterMs * 1000);
 }
 
 std::string ip() { return get_net(g_ip); }

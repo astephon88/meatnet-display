@@ -29,6 +29,13 @@ struct Pins {
     int rotation = 0;
 };
 
+// W5500 Ethernet on its own SPI bus; Seeed XIAO W5500 adapter defaults
+// (irq -1 = poll, rst -1 = the board's own reset circuit).
+struct EthPins {
+    int sck = 7, miso = 8, mosi = 9, cs = 2, irq = 10, rst = -1, spi = 3;
+    int mhz = 20;
+};
+
 struct Settings {
     std::string role = "standalone";    // "standalone", "app" or "field"
     std::string split_peer;             // field unit: app unit host/IP, "" = beacon
@@ -68,6 +75,9 @@ struct Settings {
     int battery_pin = 1;                // ADC pin of the battery divider, -1 = none
     double battery_divider = 3.0;       // V(bat) / V(pin): 200k/100k on the Waveshare
     Pins pins;
+    // Ethernet: while it has an address, WiFi (and the setup network) is off.
+    bool ethernet = false;
+    EthPins eth_pins;
     // ESP32 radio
     int supervision_probe_ms = 6000;
     int supervision_node_ms = 20000;
@@ -76,7 +86,7 @@ struct Settings {
 };
 
 // Merges the keys present in `obj` into `s`: unknown keys and values of the
-// wrong type are ignored, "pins" merges key by key, and a single
+// wrong type are ignored, "pins" and "eth_pins" merge key by key, and a single
 // upstream_node string (older settings files) becomes a list.
 void merge_settings(Settings &s, const cJSON *obj);
 void merge_settings(Settings &s, const std::string &json);

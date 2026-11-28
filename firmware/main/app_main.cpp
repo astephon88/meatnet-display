@@ -1,6 +1,6 @@
 // MeatNet unit (ESP-IDF): the standalone, app or field role, as saved in NVS.
 //
-// Joins WiFi, runs the radio (scanning and links: standalone and field) and
+// Joins WiFi (or Ethernet, which turns WiFi off), runs the radio (scanning and links: standalone and field) and
 // the MeatNet node (standalone and app); a field unit streams its radio to
 // the app unit over the split protocol. Settings are changed on the unit's
 // web page; with no WiFi set up (or none reachable) it also opens a setup
@@ -13,8 +13,10 @@
 #include <string>
 
 #include "cJSON.h"
+#include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_mac.h"
+#include "esp_ota_ops.h"
 #include "esp_random.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -29,6 +31,7 @@
 #include "nimble/nimble_port_freertos.h"
 
 #include "battery.h"
+#include "eth.h"
 #include "links.h"
 #include "proto.h"
 #include "radio.h"
@@ -308,6 +311,24 @@ static cJSON *field_json()
                               CONFIG_BT_NIMBLE_MAX_CONNECTIONS, core::ticks_ms());
 }
 
+// The unit's address and how it got it: Ethernet first (WiFi is off then),
+// the WiFi station, else the setup network.
+struct NetState {
+    std::string mode, ip, ap;
+};
+
+static NetState net_state()
+{
+    NetState n;
+    n.ap = wifi::setup_ssid();
+    std::string e = eth::ip(), w = wifi::ip();
+    if (!e.empty()) n = {"eth", e, ""};
+    else if (!w.empty()) n = {"sta", w, n.ap};
+    else if (!n.ap.empty()) n = {"ap", wifi::setup_ip(), n.ap};
+    else n.mode = "connecting";
+    return n;
+}
+
 // /api/state for the web page: the Node's (or the field radio's) tables plus
 // this unit's own state.
 static cJSON *state_json()
@@ -324,12 +345,24 @@ static cJSON *state_json()
     cJSON_AddStringToObject(o, "serial", g_serial.c_str());
     cJSON_DeleteItemFromObject(o, "role");
     cJSON_AddStringToObject(o, "role", g_role.c_str());
-    std::string ap = wifi::setup_ssid(), ip = wifi::ip();
+    NetState net = net_state();
     cJSON *w = cJSON_AddObjectToObject(o, "wifi");
-    cJSON_AddStringToObject(w, "mode", !ip.empty() ? "sta" : !ap.empty() ? "ap" : "connecting");
-    cJSON_AddStringToObject(w, "ip", !ip.empty() ? ip.c_str() : !ap.empty() ? wifi::setup_ip().c_str() : "");
+    cJSON_AddStringToObject(w, "mode", net.mode.c_str());
+    cJSON_AddStringToObject(w, "ip", net.ip.c_str());
     cJSON_AddStringToObject(w, "ssid", settings::get().wifi_ssid.c_str());
-    cJSON_AddStringToObject(w, "ap_ssid", ap.c_str());
+    cJSON_AddStringToObject(w, "ap_ssid", net.ap.c_str());
+    if (g_cfg.ethernet) {
+        cJSON *e = cJSON_AddObjectToObject(o, "eth");
+        cJSON_AddBoolToObject(e, "link", eth::link_up());
+        cJSON_AddStringToObject(e, "ip", eth::ip().c_str());
+    } else {
+        cJSON_AddNullToObject(o, "eth");
+    }
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    cJSON *fw = cJSON_AddObjectToObject(o, "firmware");
+    cJSON_AddStringToObject(fw, "version", esp_app_get_description()->version);
+    cJSON_AddStringToObject(fw, "slot", run ? run->label : "");
+    cJSON_AddBoolToObject(fw, "ota", esp_ota_get_next_update_partition(nullptr) != nullptr);
     cJSON_AddNumberToObject(o, "heap", esp_get_free_heap_size());
     cJSON_AddNumberToObject(o, "uptime", (double)(esp_timer_get_time() / 1000000));
     cJSON_AddStringToObject(o, "display", "GC9A01A 240x240");
@@ -353,9 +386,8 @@ static screen_draw::View screen_view()
     static int page = 0;
     static int64_t page_at = 0;
     core::Settings cfg = settings::get();
-    std::string ap = wifi::setup_ssid(), ip = wifi::ip();
-    std::string mode = !ap.empty() ? "ap" : !ip.empty() ? "sta" : "connecting";
-    std::string shown_ip = !ap.empty() ? wifi::setup_ip() : ip;
+    NetState net = net_state();
+    const std::string &mode = net.mode, &shown_ip = net.ip, &ap = net.ap;
     std::vector<readings::Item> items;
     if (g_role == "field") {
         cJSON *st = field_json();
@@ -429,6 +461,29 @@ static void split_start()
              cfg.peer.empty() ? "find by beacon" : cfg.peer.c_str(), cfg.port);
 }
 
+// A firmware from /api/ota boots on trial: kept once it has been up 30 s with
+// a network (the page can reach it, so it can be replaced), otherwise the
+// previous one boots again. A crash before then also rolls back.
+static void check_new_firmware(int uptime_s, bool net)
+{
+    static bool done = false;
+    if (done) return;
+    esp_ota_img_states_t state;
+    const esp_partition_t *run = esp_ota_get_running_partition();
+    if (!run || esp_ota_get_state_partition(run, &state) != ESP_OK || state != ESP_OTA_IMG_PENDING_VERIFY) {
+        done = true;
+        return;
+    }
+    if (net && uptime_s >= 30) {
+        esp_ota_mark_app_valid_cancel_rollback();
+        ESP_LOGI(TAG, "new firmware %s kept", esp_app_get_description()->version);
+        done = true;
+    } else if (uptime_s >= 300) {
+        ESP_LOGE(TAG, "new firmware has no network after 5 min: going back to the previous one");
+        esp_ota_mark_app_invalid_rollback_and_reboot();
+    }
+}
+
 extern "C" void app_main(void)
 {
     esp_err_t err = nvs_flash_init();
@@ -453,6 +508,7 @@ extern "C" void app_main(void)
     ESP_LOGI(TAG, "MeatNet %s unit (ESP-IDF), serial %s", g_role.c_str(), g_serial.c_str());
 
     wifi::start(g_serial, g_cfg);
+    if (g_cfg.ethernet) eth::start(g_cfg);
     web::Handlers h;
     h.state = state_json;
     h.config_changed = [] { g_cfg_changed = true; };
@@ -481,9 +537,10 @@ extern "C" void app_main(void)
     radio::Radio &r = radio::Radio::get();
     for (int tick = 1;; tick++) {
         vTaskDelay(pdMS_TO_TICKS(1000));
-        bool wifi = !wifi::ip().empty();
-        if (g_role == "field" && !g_client && wifi) split_start();
-        if (g_role == "app" && !g_server && g_remote && wifi) server_start();
+        bool net = !wifi::ip().empty() || !eth::ip().empty();
+        if (g_role == "field" && !g_client && net) split_start();
+        if (g_role == "app" && !g_server && g_remote && net) server_start();
+        check_new_firmware(tick, net || !wifi::setup_ssid().empty());
         if (tick % 30) continue;
         if (g_role != "field") {
             NodeStatus st = node_status();

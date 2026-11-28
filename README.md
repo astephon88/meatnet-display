@@ -86,6 +86,12 @@ doesn't get there. So:
    second before releasing it. esptool connects and writes.
 3. Afterwards, press RESET to run the new firmware.
 
+**The Seeed XIAO ESP32-S3 Plus** (for example on Seeed's XIAO W5500 Ethernet
+adapter) connects over its own USB port, and esptool's automatic reset works:
+no buttons. Turn off its screen and battery reading before anything else
+(Advanced: untick *Use this unit's screen*, battery pin -1): the default
+screen pins are wired to the W5500.
+
 Use the `/dev/serial/by-id/…` path, since `/dev/ttyACM*` numbering changes on
 replug. If esptool never syncs and the serial output shows `rst:0x1
 (POWERON)` after each write, or I/O errors appear, the cable or USB port is
@@ -119,6 +125,35 @@ reachable at `http://<hostname>.local/` (default `meatnet.local`).
   probes, MEATER bridge, upstream nodes, display) on the app unit.
 
 Settings live in the board's flash (NVS) and survive firmware updates.
+
+### Ethernet
+
+On a board with a W5500 (the Seeed XIAO W5500 adapter's wiring is the
+default), tick **Use Ethernet** under Ethernet and reboot. While Ethernet has
+an address, the board turns WiFi and its setup network off; when the cable
+is unplugged or the address goes, WiFi comes back with the saved network (or
+the setup network). The W5500 pins can be changed on the same card.
+
+### Firmware updates over the network
+
+Once a board runs a firmware with update support, later versions go over the
+network: take `meatnet-esp32s3-app.bin` from a release (or `build/meatnet.bin`
+from a build), and under **Firmware update** choose it and press *Install &
+restart*. From a shell:
+
+```
+curl --data-binary @meatnet-esp32s3-app.bin http://meatnet.local/api/ota
+```
+
+The new firmware boots on trial. It's kept once it has been up for 30 s with
+a network; if it crashes before then, or has no network after 5 minutes, the
+board goes back to the previous one. The upload isn't password-protected,
+like the rest of the web page, so anyone on your network can install
+firmware.
+
+Update support changed the flash layout (two app slots), so a board on an
+older firmware needs one more USB flash of `meatnet-esp32s3.bin`. Its
+settings are kept.
 
 ## Linux unit
 
@@ -305,8 +340,9 @@ python tools/make_font.py
 
 `.github/workflows/build.yml` builds the Linux unit (in Alpine 3.21, with the
 core tests) and the firmware on every push and pull request. A `v*` tag
-attaches `meatnet-linux-x86_64` and `meatnet-esp32s3.bin` (with `.sha256`
-files) to that tag's release.
+attaches `meatnet-linux-x86_64`, `meatnet-esp32s3.bin` (the whole flash, for
+USB) and `meatnet-esp32s3-app.bin` (the app, for network updates), with
+`.sha256` files, to that tag's release.
 
 The screen pins default to the non-touch Waveshare board (SCK 10, MOSI 11,
 DC 8, CS 9, RST 12, BL 40). Change them under Advanced → Display pins.
@@ -316,7 +352,7 @@ DC 8, CS 9, RST 12, BL 40). Change them under Advanced → Display pins.
 | Path | Purpose |
 |---|---|
 | `core/` | Portable C++17 shared by every unit: wire formats (`protocol`), node logic (`node`: tables, link management, request routing, flooding), two-unit protocol (`split`: TCP + UDP beacon, both sides), MEATER bridge, link tables, settings, web API status, readings, screen pages, power/standby |
-| `firmware/` | ESP-IDF project for the ESP32-S3: NimBLE central (`components/radio`) and peripheral, WiFi with setup network and captive portal, settings in NVS, web server, GC9A01A screen, battery ADC |
+| `firmware/` | ESP-IDF project for the ESP32-S3: NimBLE central (`components/radio`) and peripheral, WiFi with setup network and captive portal, W5500 Ethernet, network updates, settings in NVS, web server, GC9A01A screen, battery ADC |
 | `linux/` | Linux unit: BlueZ peripheral and central over GDBus, settings file, small HTTP server |
 | `www/index.html` | The web page, built into both |
 | `tests/` | Core tests (doctest) |

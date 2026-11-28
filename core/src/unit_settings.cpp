@@ -13,7 +13,7 @@ namespace {
 
 // The scalar settings: one row drives loading, saving and the web page's
 // validation. The list-valued ones (readings, linked_probes, upstream_node,
-// meater_probes, pins) are handled by name below.
+// meater_probes, pins, eth_pins) are handled by name below.
 enum : unsigned {
     REBOOT = 1,         // takes effect only after a restart
     SECRET = 2,         // shown to the page as "<name>_set"
@@ -65,19 +65,26 @@ const Field kFields[] = {
     {"supervision_node_ms", &Settings::supervision_node_ms, 1000, 32000, nullptr, REBOOT},
     {"peer_latency_max", &Settings::peer_latency_max, 0, 10, nullptr, REBOOT},
     {"coex", &Settings::coex, 0, 0, "bt,balance,wifi", REBOOT},
+    {"ethernet", &Settings::ethernet, 0, 0, nullptr, REBOOT},
 };
 
-struct PinField {
+template <class P> struct PinField {
     const char *name;
-    int Pins::*member;
+    int P::*member;
     int lo, hi;
 };
 
-const PinField kPins[] = {
+const PinField<Pins> kPins[] = {
     {"sck", &Pins::sck, -1, 48},   {"mosi", &Pins::mosi, -1, 48}, {"dc", &Pins::dc, -1, 48},
     {"cs", &Pins::cs, -1, 48},     {"rst", &Pins::rst, -1, 48},   {"bl", &Pins::bl, -1, 48},
     {"spi", &Pins::spi, -1, 48},   {"baud", &Pins::baud, 1000000, 80000000},
     {"rotation", &Pins::rotation, 0, 3},
+};
+
+const PinField<EthPins> kEthPins[] = {
+    {"sck", &EthPins::sck, 0, 48},  {"miso", &EthPins::miso, 0, 48}, {"mosi", &EthPins::mosi, 0, 48},
+    {"cs", &EthPins::cs, 0, 48},    {"int", &EthPins::irq, -1, 48},  {"rst", &EthPins::rst, -1, 48},
+    {"spi", &EthPins::spi, 2, 3},   {"mhz", &EthPins::mhz, 1, 40},
 };
 
 }  // namespace
@@ -114,6 +121,21 @@ static void take(const cJSON *o, const char *k, std::vector<std::string> &out)
     const cJSON *e;
     cJSON_ArrayForEach(e, v)
         if (cJSON_IsString(e)) out.push_back(e->valuestring);
+}
+
+template <class P, size_t N>
+static void merge_pins(const cJSON *o, const char *key, const PinField<P> (&table)[N], P &out)
+{
+    const cJSON *pins = cJSON_GetObjectItemCaseSensitive(o, key);
+    if (cJSON_IsObject(pins))
+        for (const auto &p : table) take(pins, p.name, out.*p.member);
+}
+
+template <class P, size_t N>
+static void add_pins(cJSON *o, const char *key, const PinField<P> (&table)[N], const P &in)
+{
+    cJSON *p = cJSON_AddObjectToObject(o, key);
+    for (const auto &pf : table) cJSON_AddNumberToObject(p, pf.name, in.*pf.member);
 }
 
 void merge_settings(Settings &s, const cJSON *o)
@@ -159,9 +181,8 @@ void merge_settings(Settings &s, const cJSON *o)
             s.meater_probes.push_back(m);
         }
     }
-    const cJSON *pins = cJSON_GetObjectItemCaseSensitive(o, "pins");
-    if (cJSON_IsObject(pins))
-        for (const PinField &p : kPins) take(pins, p.name, s.pins.*p.member);
+    merge_pins(o, "pins", kPins, s.pins);
+    merge_pins(o, "eth_pins", kEthPins, s.eth_pins);
 }
 
 void merge_settings(Settings &s, const std::string &json)
@@ -211,8 +232,8 @@ cJSON *settings_to_json(const Settings &s, bool secrets)
         cJSON_AddNumberToObject(e, "color", m.color);
         cJSON_AddItemToArray(mp, e);
     }
-    cJSON *p = cJSON_AddObjectToObject(o, "pins");
-    for (const PinField &pf : kPins) cJSON_AddNumberToObject(p, pf.name, s.pins.*pf.member);
+    add_pins(o, "pins", kPins, s.pins);
+    add_pins(o, "eth_pins", kEthPins, s.eth_pins);
     return o;
 }
 
@@ -276,6 +297,18 @@ struct Check {
         size_t n = strlen(v->valuestring);
         if (n != 0 && (n < 8 || n > 63)) return fail("8 to 63 characters (empty = open network)");
         out = v->valuestring;
+        return true;
+    }
+    // {"name": number, ...} against one pin table.
+    template <class P, size_t N> bool pins(const PinField<P> (&table)[N], P &out)
+    {
+        if (!cJSON_IsObject(v)) return fail("an object");
+        const cJSON *p;
+        cJSON_ArrayForEach(p, v) {
+            Check pc{p, p->string, err};
+            for (const auto &pf : table)
+                if (strcmp(p->string, pf.name) == 0 && !pc.num(out.*pf.member, pf.lo, pf.hi)) return false;
+        }
         return true;
     }
     // One row of kFields.
@@ -402,17 +435,10 @@ bool apply_config(Settings &s, const cJSON *req, std::string &err, bool &reboot)
             }
         } else if (k == "pins") {
             rb = true;
-            if (!cJSON_IsObject(v)) {
-                ok = c.fail("an object");
-            } else {
-                const cJSON *p;
-                cJSON_ArrayForEach(p, v) {
-                    Check pc{p, p->string, err};
-                    for (const PinField &pf : kPins)
-                        if (strcmp(p->string, pf.name) == 0) ok = pc.num(n.pins.*pf.member, pf.lo, pf.hi);
-                    if (!ok) break;
-                }
-            }
+            ok = c.pins(kPins, n.pins);
+        } else if (k == "eth_pins") {
+            rb = true;
+            ok = c.pins(kEthPins, n.eth_pins);
         }
         if (!ok) return false;
     }
