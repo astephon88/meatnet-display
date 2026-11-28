@@ -783,13 +783,17 @@ void Node::update_adverts(int64_t now)
             if (kv.second.body.size() > 18 && (kv.second.body[18] & 0x03) == protocol::PROBE_MODE_INSTANT_READ)
                 fast = true;
         }
-        for (auto &kv : link_status) {
-            if (done.count(kv.first) || now - kv.second.second > 10000) continue;
-            payloads.push_back({protocol::probe_advert_from_status(kv.first, kv.second.first, 1), false});
-            if (kv.second.first.size() > 21 &&
-                (kv.second.first[21] & 0x03) == protocol::PROBE_MODE_INSTANT_READ)
-                fast = true;
-        }
+        // Probes we have no advert for, from our own links and (further
+        // away, as the spec asks: every probe on the network) other nodes.
+        auto from_status = [&](const Bytes &serial4, const Bytes &status, int64_t ticks, int hops) {
+            if (done.count(serial4) || now - ticks > 10000) return;
+            if (mode == "linked" && !contains(wanted, serial4)) return;
+            payloads.push_back({protocol::probe_advert_from_status(serial4, status, hops), false});
+            done.insert(serial4);
+            if (status.size() > 21 && (status[21] & 0x03) == protocol::PROBE_MODE_INSTANT_READ) fast = true;
+        };
+        for (auto &kv : link_status) from_status(kv.first, kv.second.first, kv.second.second, 1);
+        for (auto &kv : via_node) from_status(kv.first, kv.second.status, kv.second.ticks, kv.second.hops);
     }
     // Bridged MEATERs, published as Combustion probes (always: bridging is
     // the point of selecting them).

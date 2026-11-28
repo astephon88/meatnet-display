@@ -104,6 +104,36 @@ TEST_CASE("with no probe to repeat, advertising says so")
     for (auto &a : r.t.adv) CHECK(a.msd.substr(3, 4) != p::ZERO4);
 }
 
+TEST_CASE("advertising repeats a probe heard through another node")
+{
+    Settings c;
+    c.upstream_node = {"BOOSTER001"};
+    Rig r(c);
+    Bytes key = p::encode_serial("BOOSTER001");
+    hear_node(r.t, "BOOSTER001", 5);
+    r.n->tick(0);
+    auto &up = r.t.link(key);
+    up.state_ = "ready";
+    r.n->service(0);
+    Bytes other("\x0A\x0B\x0C\x0D", 4);
+    up.rx["uart"] = {p::build_node_probe_status(other, status100(), 1, 42)};
+    r.n->service(10);
+    r.n->tick(100);
+    std::vector<Bytes> repeated;
+    for (auto &a : r.t.adv)
+        if (a.msd[2] == p::PRODUCT_TYPE_NODE) repeated.push_back(a.msd);
+    REQUIRE(repeated.size() == 1);                  // no serial-0 advert beside it
+    CHECK(repeated[0].substr(3, 4) == other);
+    CHECK(repeated[0].substr(7, 13) == status100().substr(8, 13));
+    CHECK(repeated[0][22] == 1);                    // 2 hops
+    r.cfg.repeat_adverts = "off";
+    r.n->tick(200);
+    for (auto &a : r.t.adv) CHECK(a.msd.substr(3, 4) != other);
+    r.cfg.repeat_adverts = "all";
+    r.n->tick(10100);                               // status older than 10 s
+    for (auto &a : r.t.adv) CHECK(a.msd.substr(3, 4) != other);
+}
+
 TEST_CASE("links only selected probes")
 {
     Rig r;
