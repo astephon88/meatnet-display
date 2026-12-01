@@ -52,6 +52,7 @@ const Field kFields[] = {
     {"repeat_adverts", &Settings::repeat_adverts, 0, 0, "all,linked,off", 0},
     {"meatnet_peer", &Settings::meatnet_peer, 0, 0, nullptr, 0},
     {"upstream_push", &Settings::upstream_push, 0, 0, nullptr, 0},
+    {"push_mask", &Settings::push_mask, 0, 63, nullptr, 0},
     {"max_conn", &Settings::max_conn, 1, 9, nullptr, REBOOT},
     {"linked_scan_duty", &Settings::linked_scan_duty, 5, 50, nullptr, REBOOT},
     {"inbound_reserve", &Settings::inbound_reserve, 0, 4, nullptr, 0},
@@ -64,6 +65,7 @@ const Field kFields[] = {
     {"supervision_probe_ms", &Settings::supervision_probe_ms, 1000, 32000, nullptr, REBOOT},
     {"supervision_node_ms", &Settings::supervision_node_ms, 1000, 32000, nullptr, REBOOT},
     {"peer_latency_max", &Settings::peer_latency_max, 0, 10, nullptr, REBOOT},
+    {"node_interval_max_ms", &Settings::node_interval_max_ms, 0, 4000, nullptr, REBOOT},
     {"coex", &Settings::coex, 0, 0, "bt,balance,wifi", REBOOT},
     {"ethernet", &Settings::ethernet, 0, 0, nullptr, REBOOT},
 };

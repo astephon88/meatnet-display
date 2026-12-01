@@ -29,8 +29,9 @@ struct Central::Link {
     std::map<std::string, std::string> notify;      // char path -> sub name
     std::string write_path;
     bool write_response = false;
-    std::vector<Bytes> txq;
+    std::vector<Bytes> txq;                         // whole frames
     bool writing = false;
+    uint32_t oversize = 0;                          // frames dropped: too big for the MTU
     guint timer = 0;
     int64_t connect_at = 0, up_since = 0;
     bool discovering = false;           // a discovery is in flight
@@ -436,8 +437,7 @@ void Central::write_link(const Bytes &key, const Bytes &data)
             if (it == links_.end() || it->second->state != "ready" || it->second->write_path.empty()) return;
             l = it->second;
         }
-        size_t n = static_cast<size_t>(std::max(20, l->mtu - 3));
-        for (size_t i = 0; i < data.size(); i += n) l->txq.push_back(data.substr(i, n));
+        l->txq.push_back(data);
         link_write_next(*l);
     });
 }
@@ -574,6 +574,7 @@ struct Central::Discovery {
     uint32_t connects;
     std::map<std::string, std::pair<std::string, std::vector<std::string>>> chars;   // uuid -> (path, flags)
     int mtu = 23;
+    bool mtu_known = false;                         // BlueZ reported it (5.62+)
     std::map<std::string, std::string> notify, info;
     std::string write_path;
     bool write_response = false;
@@ -584,7 +585,7 @@ void Central::link_discover(Link &l)
 {
     if (l.discovering) return;
     l.discovering = true;
-    auto *d = new Discovery{this, l.key, l.connects, {}, 23, {}, {}, "", false, 0};
+    auto *d = new Discovery{this, l.key, l.connects, {}, 23, false, {}, {}, "", false, 0};
     g_dbus_connection_call(
         bus_, gdbus::BLUEZ, "/", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", nullptr,
         G_VARIANT_TYPE("(a{oa{sa{sv}}})"), G_DBUS_CALL_FLAGS_NONE, 5000, nullptr,
@@ -641,7 +642,10 @@ void Central::discover_objects(Discovery *d, GVariant *r)
                     g_variant_unref(f);
                 }
                 guint16 m = 0;
-                if (g_variant_lookup(c, "MTU", "q", &m) && m > d->mtu) d->mtu = m;
+                if (g_variant_lookup(c, "MTU", "q", &m)) {
+                    d->mtu_known = true;
+                    if (m > d->mtu) d->mtu = m;
+                }
                 if (uuid) d->chars[gdbus::uuid_lower(uuid)] = {path, flags};
                 g_variant_unref(c);
             }
@@ -720,6 +724,13 @@ void Central::discover_next_dis(Discovery *d)
             d);
         return;
     }
+    // Writes carry whole frames only (nodes drop a frame split across writes),
+    // so a node link at the default MTU of 23 couldn't carry most of them.
+    if (l.kind == "node" && d->mtu_known && d->mtu <= 23) {
+        delete d;
+        link_fail(l, "MTU stayed 23", 1000);
+        return;
+    }
     {
         std::lock_guard<std::mutex> g(mu_);
         l.notify = std::move(d->notify);
@@ -729,7 +740,7 @@ void Central::discover_next_dis(Discovery *d)
         l.mtu = d->mtu;
         l.state = "ready";
     }
-    log_("[links] " + l.kind + " " + l.address + " ready: setup took " + std::to_string(core::ticks_ms() - l.connect_at) +
+    log_("[links] " + l.kind + " " + core::link_name(l.key, l.kind) + " ready: setup took " + std::to_string(core::ticks_ms() - l.connect_at) +
          " ms (connect " + std::to_string(l.up_since - l.connect_at) + " ms)");
     delete d;
 }
@@ -761,7 +772,7 @@ void Central::watch_setup(Link &l)
 
 void Central::link_fail(Link &l, const std::string &why, int retry_ms)
 {
-    if (!why.empty()) log_("[links] " + l.kind + " " + l.address + ": " + why);
+    if (!why.empty()) log_("[links] " + l.kind + " " + core::link_name(l.key, l.kind) + ": " + why);
     {
         std::lock_guard<std::mutex> g(mu_);
         l.state = why.empty() ? "idle" : "error: " + why;
@@ -804,10 +815,23 @@ void Central::link_fail(Link &l, const std::string &why, int retry_ms)
 
 void Central::link_write_next(Link &l)
 {
+    // Nodes read each write on its own: pack whole frames (as many as fit for
+    // a node, one for a probe) and drop a frame that doesn't fit at all.
+    size_t room = static_cast<size_t>(std::max(20, l.mtu - 3));
+    while (!l.txq.empty() && l.txq.front().size() > room) {
+        if (l.oversize++ % 100 == 0)
+            log_("[links] " + l.kind + " " + core::link_name(l.key, l.kind) + ": " + std::to_string(l.txq.front().size()) +
+                 "-byte frame doesn't fit MTU " + std::to_string(l.mtu) + ", dropped (" +
+                 std::to_string(l.oversize) + " so far)");
+        l.txq.erase(l.txq.begin());
+    }
     if (l.writing || l.txq.empty() || l.write_path.empty()) return;
     l.writing = true;
+    size_t frames = 1;
     Bytes chunk = l.txq.front();
-    l.txq.erase(l.txq.begin());
+    if (l.kind == "node")
+        while (frames < l.txq.size() && chunk.size() + l.txq[frames].size() <= room) chunk += l.txq[frames++];
+    l.txq.erase(l.txq.begin(), l.txq.begin() + static_cast<long>(frames));
     GVariantBuilder o;
     g_variant_builder_init(&o, G_VARIANT_TYPE("a{sv}"));
     g_variant_builder_add(&o, "{sv}", "type", g_variant_new_string(l.write_response ? "request" : "command"));

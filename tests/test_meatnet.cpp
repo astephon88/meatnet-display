@@ -499,6 +499,105 @@ TEST_CASE("the upstream node gets no unsolicited traffic with upstream_push off"
     CHECK(up.written.size() == 1);          // but phone requests go through
 }
 
+TEST_CASE("push_mask picks which kinds of unsolicited traffic reach the upstream node")
+{
+    auto run = [](int mask) {
+        Settings c;
+        c.upstream_node = {"G000001CA8"};
+        c.push_mask = mask;
+        c.linked_probes = {"04030201"};
+        Rig r(c);
+        Bytes key = p::encode_serial("G000001CA8");
+        hear_node(r.t, "G000001CA8", 3);
+        hear_probe(r.t);
+        r.n->tick(0);
+        auto &up = r.t.link(key);
+        up.state_ = "ready";
+        auto &plink = r.t.link(PROBE);
+        plink.state_ = "ready";
+        plink.rx["status"] = {status100()};
+        for (int now = 0; now < 12000; now += 1000) {
+            r.n->service(now);
+            r.n->tick(now);
+            r.t.frames();
+        }
+        std::set<int> types;
+        Bytes rest;
+        for (auto &w : up.written)
+            for (auto &f : p::split_frames(w, rest)) types.insert(f.msg_type);
+        return types;
+    };
+    auto hb = run(core::PUSH_HEARTBEAT);
+    CHECK(hb.count(0x49));
+    CHECK_FALSE(hb.count(0x45));
+    CHECK_FALSE(hb.count(0x4A));
+    CHECK(run(core::PUSH_SYNC).count(0x4B));
+    auto st = run(core::PUSH_STATUS);
+    CHECK(st.count(0x45));
+    CHECK_FALSE(st.count(0x49));
+    auto assoc = run(core::PUSH_ASSOC);
+    CHECK(assoc.count(0x4A));
+    CHECK_FALSE(assoc.count(0x49));
+    CHECK_FALSE(assoc.count(0x45));
+    CHECK(run(0).empty());
+}
+
+TEST_CASE("nodes get each other's traffic relayed, Gauges included")
+{
+    Settings c;
+    c.upstream_node = {"E000002067", "G000001CA8"};
+    Rig r(c);
+    Bytes ekey = p::encode_serial("E000002067"), gkey = p::encode_serial("G000001CA8");
+    hear_node(r.t, "E000002067", 6);
+    hear_node(r.t, "G000001CA8", 3);
+    r.n->tick(0);
+    auto &eng = r.t.link(ekey);
+    auto &gauge = r.t.link(gkey);
+    eng.state_ = gauge.state_ = "ready";
+    r.n->service(0);
+    eng.written.clear();
+    gauge.written.clear();
+    eng.rx["uart"] = {p::build_heartbeat("E000002067", Bytes(6, 1), 6, false, {}, 0, 61)};
+    gauge.rx["uart"] = {p::build_heartbeat("G000001CA8", Bytes(6, 2), 3, false, {}, 0, 62)};
+    r.n->service(10);
+    auto ids = [](const FakeLink &l) {
+        std::set<uint32_t> out;
+        Bytes rest;
+        for (auto &w : l.written)
+            for (auto &f : p::split_frames(w, rest)) out.insert(f.request_id);
+        return out;
+    };
+    CHECK(ids(eng).count(62));              // the Gauge's heartbeat reaches the Engine
+    CHECK(ids(gauge).count(61));            // and the Engine's the Gauge
+}
+
+TEST_CASE("a node's own heartbeat relayed by another node isn't sent back to it")
+{
+    Settings c;
+    c.upstream_node = {"E000002067", "G000001CA8"};
+    Rig r(c);
+    Bytes ekey = p::encode_serial("E000002067"), gkey = p::encode_serial("G000001CA8");
+    hear_node(r.t, "E000002067", 6);
+    hear_node(r.t, "G000001CA8", 3);
+    r.n->tick(0);
+    auto &eng = r.t.link(ekey);
+    auto &gauge = r.t.link(gkey);
+    eng.state_ = gauge.state_ = "ready";
+    r.n->service(0);
+    eng.written.clear();
+    gauge.written.clear();
+    // The Gauge passes on the Engine's heartbeat (hop 1) and a probe's status.
+    gauge.rx["uart"] = {p::build_heartbeat("E000002067", Bytes(6, 1), 6, false, {}, 1, 71)};
+    r.n->service(10);
+    Bytes rest;
+    std::set<uint32_t> to_engine;
+    for (auto &w : eng.written)
+        for (auto &f : p::split_frames(w, rest)) to_engine.insert(f.request_id);
+    CHECK_FALSE(to_engine.count(71));
+    CHECK(core::Node::own_frame(p::build_heartbeat("E000002067", Bytes(6, 1), 6, false, {}, 1), ekey));
+    CHECK_FALSE(core::Node::own_frame(p::build_heartbeat("G000001CA8", Bytes(6, 1), 3, false, {}, 1), ekey));
+}
+
 TEST_CASE("relay counters show the app using the Display route")
 {
     Settings c;

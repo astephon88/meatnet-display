@@ -18,6 +18,28 @@ static constexpr int64_t kConnectTimeoutMs = 12000;
 static constexpr int64_t kSetupTimeoutMs = 20000;
 static constexpr int64_t kDisconnectTimeoutMs = 8000;
 static constexpr int64_t kWriteTimeoutMs = 3000;
+// Writes queued for a link (the node floods statuses, heartbeats and the
+// app's requests to every node): capped, oldest dropped, so a slow link
+// can't take the heap (an unbounded queue crashed the board).
+static constexpr size_t kTxqBytes = 4096;
+static constexpr int kWritesPerTick = 8;
+// Nodes parse each write on its own: several whole frames in one write are
+// all read, but a frame split across two writes is lost (tested on the Gauge
+// and the Engine). So writes to a node carry as many whole frames as fit in
+// MTU-3, and a frame that doesn't fit is dropped rather than split. A node
+// link needs an exchanged MTU for that: at 23 most frames wouldn't fit.
+static constexpr int kMtuTries = 3;
+static constexpr int64_t kMtuRetryMs = 500;
+// Unacked writes: each one sits in the controller until the peer takes it,
+// and the controller has room for only 12 across every connection. A peer
+// that stopped taking writes while the link stayed up (a Gauge did) once
+// held all 12, so no other link nor the phone could send. So a link reads a
+// CCCD after every few writes: packets on a connection arrive in order, so
+// the answer means the peer has every write sent before the read. At most
+// kWriteWindow writes go unconfirmed (writes go on while a read is out);
+// a read unanswered for kWriteStallMs drops the link and reopens it.
+static constexpr int kWriteWindow = 6;
+static constexpr int64_t kWriteStallMs = 15000;
 static constexpr int64_t kDropRetryMs = 1000;   // after an unexpected drop
 
 // Connection parameters (units: interval 1.25 ms, timeout 10 ms). The
@@ -71,6 +93,16 @@ struct Link {
     std::map<std::string, std::deque<std::string>> rx;
     size_t keep = 64;
     std::deque<std::string> txq;
+    size_t txq_bytes = 0;
+    uint32_t tx_dropped = 0;
+    int tx_new = 0;             // unacked writes sent since the last read
+    int tx_checking = 0;        // unacked writes the read that is out confirms
+    bool tx_check = false;      // a read is out
+    int64_t tx_check_at = 0;
+    uint32_t tx_oversize = 0;   // frames dropped: too big for the MTU
+    int64_t tx_drop_logged = 0, tx_fail_logged = 0, tx_oversize_logged = 0;
+    int mtu_tries = 0;
+    int64_t mtu_retry_at = 0;   // 0: no MTU exchange to retry
     bool tx_busy = false;
     int64_t tx_at = 0;
     int64_t started = 0, connected_at = 0, err_at = 0, disc_at = 0;
@@ -94,6 +126,8 @@ struct Link {
     {
         conn = BLE_HS_CONN_HANDLE_NONE;
         mtu = 23;
+        mtu_tries = 0;
+        mtu_retry_at = 0;
         svc_q = 0;
         svcs.clear();
         svc_i = 0;
@@ -105,6 +139,9 @@ struct Link {
         write_h = 0;
         write_rsp = false;
         txq.clear();
+        txq_bytes = 0;
+        tx_new = tx_checking = 0;
+        tx_check = false;
         tx_busy = false;
         disconnect_sent = false;
         connected_at = 0;
@@ -226,6 +263,9 @@ static std::string current_params(uint16_t conn)
     return buf;
 }
 
+// A link's device as the app shows it: node serial, probe serial, MEATER address.
+static std::string name_of(const Link &l) { return core::link_name(l.key, l.kind); }
+
 static inline void *arg_of(const Link &l)
 {
     return reinterpret_cast<void *>(static_cast<uintptr_t>(l.id));
@@ -250,7 +290,7 @@ struct LinkOps {
     {
         l.state = "error: " + why;
         l.err_at = Radio::now_ms();
-        ESP_LOGW(TAG, "%s %s: %s", l.kind.c_str(), proto::hex(l.key).c_str(), l.state.c_str());
+        ESP_LOGW(TAG, "%s %s: %s", l.kind.c_str(), name_of(l).c_str(), l.state.c_str());
         if (l.conn != BLE_HS_CONN_HANDLE_NONE && !l.disconnect_sent) {
             l.disconnect_sent = true;
             l.disc_at = l.err_at;
@@ -402,9 +442,28 @@ struct LinkOps {
                 return;
             }
         mark(l, "notify");
-        // Exchange the MTU before reporting ready, so large frames fit.
+        exchange_mtu(l);
+    }
+
+    // Exchange the MTU before reporting ready, so whole frames fit a write.
+    static void exchange_mtu(Link &l)
+    {
+        l.mtu_tries++;
         int rc = ble_gattc_exchange_mtu(l.conn, mtu_cb, arg_of(l));
-        if (rc != 0) ready(l);              // peer may have exchanged already
+        if (rc != 0) mtu_failed(l, rc);
+    }
+
+    // The peer may have exchanged already; otherwise a node link tries again
+    // and then gives up (probes are fine at 23: their requests are short).
+    static void mtu_failed(Link &l, int rc)
+    {
+        if (ble_att_mtu(l.conn) > 23 || l.kind != "node") {
+            ready(l);
+        } else if (l.mtu_tries < kMtuTries) {
+            l.mtu_retry_at = Radio::now_ms() + kMtuRetryMs;
+        } else {
+            fail(l, "MTU exchange failed (" + std::to_string(rc) + ")");
+        }
     }
 
     static int notify_cb(uint16_t conn, const struct ble_gatt_error *err,
@@ -432,8 +491,12 @@ struct LinkOps {
         ls.lock();
         Link *l = ls.find(id_of(arg));
         if (l && l->conn == conn) {
-            if (err->status == 0) l->mtu = mtu;
-            ready(*l);
+            if (err->status == 0) {
+                l->mtu = mtu;
+                ready(*l);
+            } else {
+                mtu_failed(*l, err->status);
+            }
         }
         ls.unlock();
         return 0;
@@ -444,9 +507,9 @@ struct LinkOps {
         if (l.mtu <= 23) l.mtu = ble_att_mtu(l.conn);
         l.state = "ready";
         mark(l, "mtu");
-        ESP_LOGI(TAG, "%s %s ready: %s, mtu %d", l.kind.c_str(), proto::hex(l.key).c_str(),
+        ESP_LOGI(TAG, "%s %s ready: %s, mtu %d", l.kind.c_str(), name_of(l).c_str(),
                  describe(l).c_str(), l.mtu);
-        ESP_LOGI(TAG, "%s %s setup took %lldms: %s", l.kind.c_str(), proto::hex(l.key).c_str(),
+        ESP_LOGI(TAG, "%s %s setup took %lldms: %s", l.kind.c_str(), name_of(l).c_str(),
                  (long long)(l.step_at - l.started), l.timing.c_str());
         next_read(l);
     }
@@ -495,6 +558,22 @@ struct LinkOps {
         ls.lock();
         Link *l = ls.find(id_of(arg));
         if (l && l->conn == conn) l->tx_busy = false;
+        ls.unlock();
+        return 0;
+    }
+
+    // Any answer, even an error, means the peer has the writes before it.
+    static int check_cb(uint16_t conn, const struct ble_gatt_error *err, struct ble_gatt_attr *,
+                        void *arg)
+    {
+        if (err && (err->status == BLE_HS_ETIMEOUT || err->status == BLE_HS_ENOTCONN)) return 0;
+        Links &ls = Links::get();
+        ls.lock();
+        Link *l = ls.find(id_of(arg));
+        if (l && l->conn == conn && l->tx_check) {
+            l->tx_check = false;
+            l->tx_checking = 0;
+        }
         ls.unlock();
         return 0;
     }
@@ -548,7 +627,7 @@ int Links::gap_event(::ble_gap_event *event, void *arg)
         }
         if (!expected)
             ESP_LOGW(TAG, "%s %s dropped after %llds: %s (params %s, %u drops so far)",
-                     l->kind.c_str(), proto::hex(l->key).c_str(), (long long)up_s,
+                     l->kind.c_str(), name_of(*l).c_str(), (long long)up_s,
                      why.c_str(), l->params.c_str(), (unsigned)l->drops[why]);
         break;
     }
@@ -567,13 +646,21 @@ int Links::gap_event(::ble_gap_event *event, void *arg)
         // peripheral role (phones, adverts) also on the radio, the controller
         // never carries out a 7.5 ms update. Offer the upper part of the range.
         if (self->itvl_min < kItvlMin && self->itvl_max >= kItvlMin) self->itvl_min = kItvlMin;
+        // node_interval_max_ms: a node at 500 ms answered our writes in
+        // seconds while the phone was connected (one at 50 ms didn't).
+        int node_max_ms = settings::get().node_interval_max_ms;
+        if (l->kind == "node" && node_max_ms > 0) {
+            uint16_t mx = static_cast<uint16_t>(std::max<int>(kItvlMin, std::min(3200, node_max_ms * 4 / 5)));
+            if (self->itvl_max > mx) self->itvl_max = mx;
+            if (self->itvl_min > mx) self->itvl_min = mx;
+        }
         uint16_t floor = l->supervision();
         uint32_t min_valid = ((1u + self->latency) * self->itvl_max * 125u * 2u) / 1000u + 1u;
         if (self->supervision_timeout < floor) self->supervision_timeout = floor;
         if (self->supervision_timeout < min_valid) self->supervision_timeout = min_valid;
         ESP_LOGI(TAG, "%s %s asks for interval %.1f-%.1f ms, latency %u, timeout %u ms; "
                       "using %.1f-%.1f ms, latency %u, timeout %u ms",
-                 l->kind.c_str(), proto::hex(l->key).c_str(), peer->itvl_min * 1.25,
+                 l->kind.c_str(), name_of(*l).c_str(), peer->itvl_min * 1.25,
                  peer->itvl_max * 1.25, peer->latency, peer->supervision_timeout * 10,
                  self->itvl_min * 1.25, self->itvl_max * 1.25, self->latency,
                  self->supervision_timeout * 10);
@@ -588,11 +675,11 @@ int Links::gap_event(::ble_gap_event *event, void *arg)
         if (event->conn_update.status == 0) {
             l->params = current_params(l->conn);
             ESP_LOGI(TAG, "%s %s connection parameters now %s (%lldms after connecting)",
-                     l->kind.c_str(), proto::hex(l->key).c_str(), l->params.c_str(),
+                     l->kind.c_str(), name_of(*l).c_str(), l->params.c_str(),
                      (long long)(l->connected_at ? now - l->connected_at : 0));
         } else {
             ESP_LOGW(TAG, "%s %s connection parameter update failed (%d)", l->kind.c_str(),
-                     proto::hex(l->key).c_str(), event->conn_update.status);
+                     name_of(*l).c_str(), event->conn_update.status);
         }
         break;
     case BLE_GAP_EVENT_NOTIFY_RX: {
@@ -687,13 +774,38 @@ bool Links::write(const std::string &key, const std::string &data)
     auto it = links_.find(key);
     if (it != links_.end()) {
         Link &l = *it->second;
-        if (l.state == "ready" && l.write_h) {
+        if (l.state == "ready" && l.write_h && data.size() <= kTxqBytes) {
+            size_t dropped = 0;
+            while (!l.txq.empty() && l.txq_bytes + data.size() > kTxqBytes) {
+                l.txq_bytes -= l.txq.front().size();
+                l.txq.pop_front();
+                dropped++;
+            }
+            if (dropped) {
+                l.tx_dropped += dropped;
+                int64_t now = Radio::now_ms();
+                if (now - l.tx_drop_logged > 10000) {
+                    l.tx_drop_logged = now;
+                    ESP_LOGW(TAG, "%s %s: write queue full, %u writes dropped so far", l.kind.c_str(),
+                             name_of(l).c_str(), (unsigned)l.tx_dropped);
+                }
+            }
             l.txq.push_back(data);
+            l.txq_bytes += data.size();
             ok = true;
         }
     }
     unlock();
     return ok;
+}
+
+size_t Links::queued_bytes()
+{
+    lock();
+    size_t n = 0;
+    for (auto &kv : links_) n += kv.second->txq_bytes;
+    unlock();
+    return n;
 }
 
 bool Links::any_connected()
@@ -775,26 +887,78 @@ void Links::tick()
                 continue;
             }
         }
-        // Writes: one chunk per tick, one acked write outstanding at a time.
-        if (l.state == "ready" && !l.txq.empty()) {
-            if (l.tx_busy && now - l.tx_at > kWriteTimeoutMs) l.tx_busy = false;
-            if (!l.tx_busy) {
-                std::string &data = l.txq.front();
-                size_t n = l.mtu > 23 ? static_cast<size_t>(l.mtu - 3) : 20;
-                if (n > data.size()) n = data.size();
-                int rc = l.write_rsp
-                    ? ble_gattc_write_flat(l.conn, l.write_h, data.data(), n, LinkOps::write_cb, arg_of(l))
-                    : ble_gattc_write_no_rsp_flat(l.conn, l.write_h, data.data(), n);
-                if (rc == 0) {
-                    if (l.write_rsp) {
-                        l.tx_busy = true;
-                        l.tx_at = now;
-                    }
-                    if (n < data.size()) data.erase(0, n);
-                    else l.txq.pop_front();
-                }                            // else: retry next tick
-            }
+        if (l.mtu_retry_at && now >= l.mtu_retry_at) {
+            l.mtu_retry_at = 0;
+            if (l.conn != BLE_HS_CONN_HANDLE_NONE && l.state.rfind("error", 0) != 0) LinkOps::exchange_mtu(l);
         }
+        // Writes: one acked write outstanding at a time, or kWriteWindow
+        // unacked ones until the peer confirms them.
+        if (l.state == "ready" && l.tx_busy && now - l.tx_at > kWriteTimeoutMs) l.tx_busy = false;
+        if (l.state == "ready" && l.tx_check && now - l.tx_check_at > kWriteStallMs) {
+            l.drops["write stall"]++;
+            ESP_LOGW(TAG, "%s %s: writes not taken for %llds, %u bytes waiting; reconnecting",
+                     l.kind.c_str(), name_of(l).c_str(), (long long)((now - l.tx_check_at) / 1000),
+                     (unsigned)l.txq_bytes);
+            LinkOps::fail(l, "write stall");
+            l.err_at = now - l.backoff_ms + kDropRetryMs;
+        }
+        uint16_t check_h = 0;
+        for (auto &sub : l.subs)
+            if (sub.on && sub.cccd) {
+                check_h = sub.cccd;
+                break;
+            }
+        auto check = [&]() {
+            if (l.state != "ready" || !check_h || l.tx_check || !l.tx_new) return;
+            if (ble_gattc_read(l.conn, check_h, LinkOps::check_cb, arg_of(l)) != 0) return;
+            l.tx_check = true;
+            l.tx_check_at = now;
+            l.tx_checking = l.tx_new;
+            l.tx_new = 0;
+        };
+        for (int w = 0; w < kWritesPerTick && l.state == "ready" && !l.txq.empty() && !l.tx_busy; w++) {
+            if (!l.write_rsp && check_h && l.tx_new + l.tx_checking >= kWriteWindow) break;
+            // Whole frames only: as many as fit for a node, one for a probe.
+            size_t room = l.mtu > 23 ? static_cast<size_t>(l.mtu - 3) : 20;
+            if (l.txq.front().size() > room) {
+                l.tx_oversize++;
+                if (now - l.tx_oversize_logged > 10000) {
+                    l.tx_oversize_logged = now;
+                    ESP_LOGW(TAG, "%s %s: %u-byte frame doesn't fit MTU %d, dropped (%u so far)", l.kind.c_str(),
+                             name_of(l).c_str(), (unsigned)l.txq.front().size(), l.mtu,
+                             (unsigned)l.tx_oversize);
+                }
+                l.txq_bytes -= l.txq.front().size();
+                l.txq.pop_front();
+                continue;
+            }
+            size_t frames = 1, n = l.txq.front().size();
+            if (l.kind == "node")
+                while (frames < l.txq.size() && n + l.txq[frames].size() <= room) n += l.txq[frames++].size();
+            tx_buf_.clear();
+            for (size_t k = 0; k < frames; k++) tx_buf_ += l.txq[k];
+            int rc = l.write_rsp
+                ? ble_gattc_write_flat(l.conn, l.write_h, tx_buf_.data(), n, LinkOps::write_cb, arg_of(l))
+                : ble_gattc_write_no_rsp_flat(l.conn, l.write_h, tx_buf_.data(), n);
+            if (rc != 0) {                   // retry next tick
+                if (now - l.tx_fail_logged > 10000) {
+                    l.tx_fail_logged = now;
+                    ESP_LOGW(TAG, "%s %s: write refused (%d), %u bytes waiting", l.kind.c_str(),
+                             name_of(l).c_str(), rc, (unsigned)l.txq_bytes);
+                }
+                break;
+            }
+            if (l.write_rsp) {
+                l.tx_busy = true;
+                l.tx_at = now;
+            } else {
+                l.tx_new++;
+                if (l.tx_new >= kWriteWindow / 2) check();
+            }
+            l.txq_bytes -= n;
+            for (size_t k = 0; k < frames; k++) l.txq.pop_front();
+        }
+        check();                             // confirm the rest, so a stall shows without more traffic
         ++it;
     }
     // One connect in flight at a time; scanning must be paused for it.
@@ -850,6 +1014,7 @@ std::vector<core::LinkReport> Links::collect()
         r.drops = l.drops;
         r.params = l.params;
         r.asked = l.asked;
+        r.waiting = l.tx_new + l.tx_checking;
         for (auto &q : l.rx)
             while (!q.second.empty()) {
                 r.rx.emplace_back(q.first, std::move(q.second.front()));
@@ -868,7 +1033,8 @@ std::vector<core::LinkSummary> Links::summaries()
     for (auto &kv : links_) {
         const Link &l = *kv.second;
         out.push_back({l.kind, core::link_name(l.key, l.kind), l.state, l.count, l.mtu,
-                       core::link_stats(l.connects, l.drops, l.params, l.asked)});
+                       core::link_stats(l.connects, l.drops, l.params, l.asked,
+                                        l.tx_new + l.tx_checking)});
     }
     unlock();
     return out;

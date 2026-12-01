@@ -1,5 +1,6 @@
 #include "peripheral.h"
 
+#include <algorithm>
 #include <cstring>
 
 
@@ -208,8 +209,13 @@ void Peripheral::on_write(const std::string &data, GVariant *options)
     bool fresh = it == device_ids_.end();
     int id = !fresh ? it->second : (device_ids_[device] = static_cast<int>(device_ids_.size()) + 1);
     guint16 mtu = 0;
-    if (fresh && g_variant_lookup(options, "mtu", "q", &mtu))
-        log_("[host] phone " + device.substr(device.rfind('/') + 1) + ": ATT MTU " + std::to_string(mtu));
+    if (g_variant_lookup(options, "mtu", "q", &mtu) && mtus_[device] != mtu) {
+        if (fresh) log_("[host] phone " + device.substr(device.rfind('/') + 1) + ": ATT MTU " + std::to_string(mtu));
+        mtus_[device] = mtu;
+        int least = mtu;
+        for (auto &kv : mtus_) least = std::min(least, kv.second);
+        notify_room_ = static_cast<size_t>(std::max(20, least - 3));
+    }
     inbound.insert(id);
     rx_.push_back({id, data});
 }
@@ -253,15 +259,22 @@ void Peripheral::set_standby(bool on)
 
 void Peripheral::service()
 {
+    // The app reads every whole frame in a notification: pack queued frames
+    // up to notify_room_ (a single larger frame still goes on its own).
     for (size_t i = 0; i < TX_PER_SERVICE && !txq_.empty(); i++) {
+        Bytes packet = std::move(txq_.front());
+        txq_.pop_front();
+        while (!txq_.empty() && packet.size() + txq_.front().size() <= notify_room_) {
+            packet += txq_.front();
+            txq_.pop_front();
+        }
         GVariantBuilder b;
         g_variant_builder_init(&b, G_VARIANT_TYPE("a{sv}"));
-        g_variant_builder_add(&b, "{sv}", "Value", gdbus::bytes(txq_.front()));
+        g_variant_builder_add(&b, "{sv}", "Value", gdbus::bytes(packet));
         g_dbus_connection_emit_signal(bus_, nullptr, tx_->path.c_str(), "org.freedesktop.DBus.Properties",
                                       "PropertiesChanged",
                                       g_variant_new("(sa{sv}as)", "org.bluez.GattCharacteristic1", &b, nullptr),
                                       nullptr);
-        txq_.pop_front();
     }
     if (adv_dirty_ && started_ && !adv_busy_) {
         adv_dirty_ = false;

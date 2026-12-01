@@ -46,6 +46,7 @@ public:
     // and links removed since the last call.
     std::vector<core::LinkReport> collect();
     std::vector<std::string> take_removed();
+    size_t queued_bytes();                          // writes waiting, all links
     std::vector<core::LinkSummary> summaries();     // for the status page (doesn't drain rx)
 
     bool any_connected();
@@ -67,6 +68,7 @@ private:
     SemaphoreHandle_t mutex_;
     std::map<std::string, std::unique_ptr<Link>> links_;
     std::vector<std::string> removed_;
+    std::string tx_buf_;                // one write being built (tick only)
     uint32_t next_id_ = 1;
     uint32_t total_rx_ = 0;
 };

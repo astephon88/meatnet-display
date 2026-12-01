@@ -148,7 +148,7 @@ void Node::send(const Port &port, const Bytes &frame)
 }
 
 void Node::flood(const Bytes &frame, const std::optional<Port> &origin, bool inbound,
-                 std::optional<bool> links)
+                 std::optional<bool> links, unsigned kind)
 {
     bool to_links = links ? *links : push_upstream();
     if (inbound) {
@@ -162,6 +162,7 @@ void Node::flood(const Bytes &frame, const std::optional<Port> &origin, bool inb
     }
     if (to_links) {
         for (auto &kl : node_links()) {
+            if (kind & PUSH_RELAY && own_frame(frame, kl.first)) continue;
             if (!origin || *origin != Port::link(kl.first)) {
                 kl.second->write(frame);
                 if (origin && origin->in) count_via(true, frame);
@@ -171,10 +172,22 @@ void Node::flood(const Bytes &frame, const std::optional<Port> &origin, bool inb
 }
 
 // A message of our own: never handle it again when it comes back round.
-void Node::flood_own(const Bytes &frame)
+void Node::flood_own(const Bytes &frame, unsigned kind)
 {
     ids.seen(rid_of(frame));
-    flood(frame);
+    flood(frame, std::nullopt, true, push(kind), kind);
+}
+
+// A node's own heartbeat or status (its serial leads the payload): relaying
+// it back to that node only loads it (the Engine got its own heartbeats back
+// via the Gauge, two thirds of what filled its write queue).
+bool Node::own_frame(const Bytes &frame, const Bytes &key)
+{
+    if (frame.size() < 20 || (static_cast<uint8_t>(frame[4]) & protocol::RESPONSE_FLAG)) return false;
+    uint8_t mt = static_cast<uint8_t>(frame[4]);
+    if (mt != protocol::MSG_HEARTBEAT && mt != protocol::MSG_GAUGE_STATUS && mt != protocol::MSG_ENGINE_STATUS)
+        return false;
+    return frame.compare(10, 10, protocol::encode_serial(key)) == 0;
 }
 
 // -- periodic work -----------------------------------------------------------------------------
@@ -202,11 +215,11 @@ void Node::tick(std::optional<int64_t> now_opt)
             hb_at_ = now;
             send_heartbeat();
         }
-        if (push_upstream() && !node_links().empty() &&
+        if (push(PUSH_SYNC) && !node_links().empty() &&
             (!sync_at_ || now - *sync_at_ >= SYNC_LIST_MS)) {
             sync_at_ = now;
             flood(protocol::build_sync_thermometer_list(t.mac, {slots.begin(), slots.begin() + 4}),
-                  std::nullopt, false);
+                  std::nullopt, false, true);
         }
     }
 }
@@ -248,12 +261,15 @@ void Node::service_link(const Bytes &key, Link &link, int64_t now)
         logf(log, "[link] %s %s: %s", link.kind().c_str(), link_name(key, link).c_str(), state.c_str());
         if (link.kind() == "meater" && peer_features() && (state == "ready" || prev == "ready"))
             flood(protocol::build_device_connected(state == "ready", protocol::PRODUCT_TYPE_PROBE,
-                                                   meater::serial_for(key)));
+                                                   meater::serial_for(key)),
+                  std::nullopt, true, push(PUSH_NOTICE));
         if (link.kind() == "probe" && peer_features()) {
             if (state == "ready")
-                flood(protocol::build_device_connected(true, protocol::PRODUCT_TYPE_PROBE, key));
+                flood(protocol::build_device_connected(true, protocol::PRODUCT_TYPE_PROBE, key), std::nullopt, true,
+                      push(PUSH_NOTICE));
             else if (prev == "ready")
-                flood(protocol::build_device_connected(false, protocol::PRODUCT_TYPE_PROBE, key));
+                flood(protocol::build_device_connected(false, protocol::PRODUCT_TYPE_PROBE, key), std::nullopt, true,
+                      push(PUSH_NOTICE));
         }
         if (link.kind() == "node" && state == "ready") on_node_link_ready(key);
     }
@@ -279,7 +295,7 @@ void Node::service_link(const Bytes &key, Link &link, int64_t now)
             if (status.size() >= 48) {
                 link_status[key] = {status, now};
                 assign_slot(key);
-                flood_own(protocol::build_node_probe_status(key, status, 1));
+                flood_own(protocol::build_node_probe_status(key, status, 1), PUSH_STATUS);
                 stats["status_sent"]++;
             }
         }
@@ -389,7 +405,7 @@ void Node::meater_update(const Bytes &addr, int64_t now)
     sess.status = meater::build_status(fields, sess.base, log_max, sess.session, MEATER_SAMPLE_MS);
     sess.at = now;
     assign_slot(sess.serial);
-    flood_own(protocol::build_node_probe_status(sess.serial, sess.status, 1));
+    flood_own(protocol::build_node_probe_status(sess.serial, sess.status, 1), PUSH_STATUS);
     stats["status_sent"]++;
 }
 
@@ -495,7 +511,7 @@ void Node::meater_link(const Bytes &serial4)
     if (!links_table) return;
     protocol::LinkEntry entry{protocol::PRODUCT_TYPE_PROBE, serial4, unix_time(), false};
     if (links_table->link(entry)) {
-        flood_own(protocol::build_link_notification(true, entry));
+        flood_own(protocol::build_link_notification(true, entry), PUSH_NOTICE);
         logf(log, "[meater] %s linked to MeatNet", protocol::probe_serial_str(serial4).c_str());
     }
 }
@@ -749,7 +765,7 @@ void Node::on_node_link_ready(const Bytes &key)
 {
     Port port = Port::link(key);
     peer_serial[port] = key;
-    if (!push_upstream()) return;
+    if (!push(PUSH_ASSOC)) return;
     // Ask the node to associate with us, as a node joining another does.
     Bytes frame = protocol::build_request(protocol::MSG_ASSOCIATE_NODE, Bytes());
     uint32_t rid = rid_of(frame);
@@ -873,10 +889,10 @@ void Node::on_frame(const Port &port, const Frame &f, int64_t now)
             peer_serial[port] = hb->serial;
             if (hb->ptype != PRODUCT_TYPE_UNKNOWN) node_number(hb->serial);
         }
-        if (auto fw = bump_heartbeat(f)) flood(*fw, port);
+        if (auto fw = bump_heartbeat(f)) flood(*fw, port, true, push(PUSH_RELAY), PUSH_RELAY);
     } else if (mt == MSG_SYNC_THERMOMETER_LIST) {
         on_sync_list(f);
-        flood(f.raw, port, false);
+        flood(f.raw, port, false, push(PUSH_RELAY), PUSH_RELAY);
     } else if (mt == MSG_ASSOCIATE_NODE) {
         send(port, build_response(mt, f.request_id, true, Bytes()));
     } else if (mt == MSG_LINK_DEVICE || mt == MSG_UNLINK_DEVICE || mt == MSG_DEVICE_LINKED ||
@@ -1080,7 +1096,7 @@ void Node::on_remote_status(const Port &port, const Frame &f, int64_t now)
         via_node[r->serial4] = {r->status, now, r->hops + 1, port};
         assign_slot(r->serial4);
     }
-    if (auto fw = protocol::bump_node_probe_status(f)) flood(*fw, port);
+    if (auto fw = protocol::bump_node_probe_status(f)) flood(*fw, port, true, push(PUSH_RELAY), PUSH_RELAY);
 }
 
 void Node::on_topology(const Port &port, const Frame &f, int64_t now)
@@ -1163,7 +1179,8 @@ void Node::send_heartbeat()
         }
     }
     if (records.size() > 4) records.resize(4);
-    flood_own(protocol::build_heartbeat(serial, t.mac, protocol::PRODUCT_TYPE_DISPLAY, hb_inbound_, records));
+    flood_own(protocol::build_heartbeat(serial, t.mac, protocol::PRODUCT_TYPE_DISPLAY, hb_inbound_, records),
+              PUSH_HEARTBEAT);
 }
 
 void Node::on_sync_list(const Frame &f)
@@ -1229,12 +1246,12 @@ void Node::on_link_msg(const Port &port, const Frame &f, int64_t)
         if (e) {
             bool linked = mt == MSG_LINK_DEVICE;
             linked ? lt->link(*e) : lt->unlink(*e);
-            flood_own(build_link_notification(linked, *e));
+            flood_own(build_link_notification(linked, *e), PUSH_NOTICE);
         }
         send(port, build_response(mt, f.request_id, e.has_value(), Bytes()));
     } else if (mt == MSG_DEVICE_LINKED || mt == MSG_DEVICE_UNLINKED) {
         if (auto e = parse_link_device(f.payload)) lt->merge({*e}, mt == MSG_DEVICE_LINKED, serial, peer());
-        flood(f.raw, port);
+        flood(f.raw, port, true, push(PUSH_RELAY), PUSH_RELAY);
     } else if (mt == MSG_SET_PROXIMITY_LINKING) {
         lt->proximity = !f.payload.empty() && f.payload[0];
         lt->save();

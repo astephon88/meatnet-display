@@ -16,7 +16,13 @@ CONFIG_BT_NIMBLE_MAX_CONNECTIONS=6
 # connection. At 6, a third outbound link failed with 0x07 (memory capacity).
 CONFIG_BT_CTRL_BLE_MAX_ACT=10
 CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=247
+# Small packet buffers: every frame fits one, and NimBLE doesn't fall back
+# to the larger pool; 12 ran out with a slow node link holding them.
+CONFIG_BT_NIMBLE_MSYS_1_BLOCK_COUNT=24
 CONFIG_BT_NIMBLE_SECURITY_ENABLE=n
+# Its callbacks log, and every log line is formatted by our hook on the
+# caller's stack: 4096 overflowed (2026-11-29).
+CONFIG_BT_NIMBLE_HOST_TASK_STACK_SIZE=6144
 
 # --- WiFi + Bluetooth share the radio: software coexistence on.
 CONFIG_ESP_COEX_SW_COEXIST_ENABLE=y

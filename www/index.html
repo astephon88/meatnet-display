@@ -44,6 +44,7 @@ small{color:#9aa0a6}.err{color:#e06666}.ok{color:#5fd873}
 <b>Free heap</b><span id="heap">--</span>
 <b>Uptime</b><span id="up">--</span>
 <b id="fwlbl" style="display:none">Firmware</b><span id="fwver" style="display:none">--</span>
+<b id="rstlbl" style="display:none">Last restart</b><span id="rst" style="display:none">--</span>
 </div></div>
 
 <h2 class="nofield">Probes</h2>
@@ -123,6 +124,7 @@ small{color:#9aa0a6}.err{color:#e06666}.ok{color:#5fd873}
 <div class="row"><div style="flex:1"><label>Probe supervision timeout, ms *</label><input type="number" id="supp" min="1000" max="32000" step="500" onchange="setCfg({supervision_probe_ms:+this.value},'rmsg')"></div>
 <div style="flex:1"><label>Node supervision timeout, ms *</label><input type="number" id="supn" min="1000" max="32000" step="500" onchange="setCfg({supervision_node_ms:+this.value},'rmsg')"></div></div>
 <label>Highest peer latency to grant * <small>(0 = peers answer every interval)</small></label><input type="number" id="lat" min="0" max="10" onchange="setCfg({peer_latency_max:+this.value},'rmsg')">
+<label>Longest interval to grant a node, ms * <small>(0 = what the node asks for, usually 500; shorter keeps a node answering quickly while a phone is connected, at some battery cost to the node)</small></label><input type="number" id="nitv" min="0" max="4000" step="10" onchange="setCfg({node_interval_max_ms:+this.value},'rmsg')">
 <label>WiFi/Bluetooth coexistence *</label>
 <select id="coex" onchange="setCfg({coex:this.value},'rmsg')"><option value="bt">Prefer Bluetooth</option><option value="balance">Balance</option><option value="wifi">Prefer WiFi</option></select>
 <small id="rmsg"></small>
@@ -132,7 +134,7 @@ small{color:#9aa0a6}.err{color:#e06666}.ok{color:#5fd873}
 <div class="card">
 <label>Re-advertise probes heard</label>
 <select id="rep" onchange="setCfg({repeat_adverts:this.value})"><option value="all">All probes</option><option value="linked">Only relayed probes</option><option value="off">Off</option></select>
-<div class="chk"><input type="checkbox" id="upush" onchange="setCfg({upstream_push:this.checked})"><label for="upush">Also push status, heartbeats and syncs to the upstream node (turn off for a Gauge on firmware before late 2026, which drops nodes that write to it unprompted)</label></div>
+<div class="chk"><input type="checkbox" id="upush" onchange="setCfg({upstream_push:this.checked})"><label for="upush">Also push to the upstream node: status, heartbeats, syncs and relays (turn off for a Gauge on firmware before late 2026, which drops nodes that write to it unprompted)</label></div>
 <div class="chk"><input type="checkbox" id="peer" onchange="setCfg({meatnet_peer:this.checked})"><label for="peer">MeatNet node messages (heartbeats, link tables, connect notices)</label></div>
 <div class="row"><div style="flex:1"><label>Connections kept for phones</label><input type="number" id="res" min="0" max="4" onchange="setCfg({inbound_reserve:+this.value})"></div>
 <div style="flex:1"><label>BLE connection limit *</label><input type="number" id="maxc" min="1" max="9" onchange="setCfg({max_conn:+this.value})"></div></div>
@@ -193,7 +195,7 @@ function renderCfg(){
   $('aphint').textContent=cfg.ap_password_set?'(one is saved)':'(none saved: the setup network is open)';
   // Radio settings exist on the C++ units only.
   $('radio').style.display=cfg.supervision_probe_ms!=null?'':'none';
-  if(cfg.supervision_probe_ms!=null){$('supp').value=cfg.supervision_probe_ms;$('supn').value=cfg.supervision_node_ms;$('lat').value=cfg.peer_latency_max;$('coex').value=cfg.coex;}
+  if(cfg.supervision_probe_ms!=null){$('supp').value=cfg.supervision_probe_ms;$('supn').value=cfg.supervision_node_ms;$('lat').value=cfg.peer_latency_max;$('nitv').value=cfg.node_interval_max_ms;$('coex').value=cfg.coex;}
 }
 function saveAp(){
   var o={};
@@ -292,6 +294,13 @@ function upd(s){
   var fw=s.firmware;['fwlbl','fwver'].forEach(function(i){$(i).style.display=fw?'':'none';});
   if(fw)$('fwver').textContent=fw.version+(fw.slot?' ('+fw.slot+')':'');
   $('fwsec').style.display=fw&&fw.ota?'':'none';
+  var r=s.reset;['rstlbl','rst'].forEach(function(i){$(i).style.display=r?'':'none';});
+  if(r&&!($('rst').querySelector('details')||{}).open){
+    var t=esc(r.reason)+(r.detail?': '+esc(r.detail):'');
+    if(r.prev_uptime_s!=null)t+='<br><small>after '+Math.floor(r.prev_uptime_s/3600)+'h '+Math.floor(r.prev_uptime_s%3600/60)+'m up; boot '+r.boots+' since power on</small>';
+    if(r.last_lines&&r.last_lines.length)t+='<details><summary><small>last log lines before it</small></summary><pre style="font-size:11px;white-space:pre-wrap;margin:0">'+r.last_lines.map(esc).join(String.fromCharCode(10))+'</pre></details>';
+    $('rst').innerHTML=t;
+  }
   $('inb').textContent=s.inbound+' of '+s.max_conn+' BLE connections';
   $('lnk').innerHTML=s.links.length?s.links.map(function(l){
     var t=esc(l.kind+' '+l.serial+': '+l.state),st=l.stats;

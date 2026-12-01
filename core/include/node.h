@@ -35,6 +35,17 @@
 
 namespace core {
 
+// What upstream_push sends to the node links (Settings::push_mask bits).
+enum PushKind : unsigned {
+    PUSH_HEARTBEAT = 1,     // our heartbeats
+    PUSH_STATUS = 2,        // statuses of probes (and MEATERs) we link
+    PUSH_SYNC = 4,          // our thermometer sync list
+    PUSH_ASSOC = 8,         // association request + link-table reads on link up
+    PUSH_NOTICE = 16,       // device connected/disconnected, link notices
+    PUSH_RELAY = 32,        // what one node sends, passed on to the others
+};
+
+
 constexpr int64_t PROBE_STALE_MS = 30000;   // forget a probe not heard for this long
 constexpr int64_t NODE_STALE_MS = 60000;
 constexpr int64_t FRESH_MS = 5000;          // a source younger than this is "live"
@@ -163,9 +174,12 @@ public:
     std::vector<Bytes> upstream_serials() const;
     bool peer_features() const { return cfg.meatnet_peer; }
     // Send our own traffic (status, heartbeats, syncs, link notices,
-    // association) to the upstream node too. A Giant Grill Gauge on firmware
-    // before late 2026 drops a node that writes to it unprompted.
+    // association) to the upstream node too, the kinds in push_mask. A Giant
+    // Grill Gauge on firmware before late 2026 drops a node that writes to it
+    // unprompted.
     bool push_upstream() const { return peer_features() && cfg.upstream_push; }
+    bool push(unsigned kind) const { return push_upstream() && (cfg.push_mask & kind); }
+    static bool own_frame(const Bytes &frame, const Bytes &key);    // key's own heartbeat/status
     bool meater_enabled() const { return cfg.meater_bridge; }
     std::map<Bytes, MeaterProbe> meater_selected() const;
     int link_budget() const;    // outbound probe + MEATER links we may hold
@@ -215,10 +229,11 @@ private:
     void count_via(bool to_node, const Bytes &frame, const Bytes &key = Bytes());
     void send(const Port &port, const Bytes &frame);
     // Send to every port except the one the message came from. links: node
-    // links only when push_upstream() (nullopt); true: always.
+    // links only when push_upstream() (nullopt); true: always. kind: a
+    // PushKind; relays skip the node whose own heartbeat/status it is.
     void flood(const Bytes &frame, const std::optional<Port> &origin = std::nullopt,
-               bool inbound = true, std::optional<bool> links = std::nullopt);
-    void flood_own(const Bytes &frame);
+               bool inbound = true, std::optional<bool> links = std::nullopt, unsigned kind = 0);
+    void flood_own(const Bytes &frame, unsigned kind);
 
     void service_link(const Bytes &key, Link &link, int64_t now);
 

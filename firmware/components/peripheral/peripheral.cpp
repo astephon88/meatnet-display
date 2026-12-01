@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "host/ble_gap.h"
 #include "host/ble_hs.h"
+#include "nimble_bufs.h"
 #include "proto.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
@@ -12,7 +13,6 @@
 namespace periph {
 
 static const char *TAG = "periph";
-static constexpr size_t kTxqMax = 240;
 static constexpr int kMbufReserve = 8;     // left for what the links receive
 static const Bytes kFlagsAd("\x02\x01\x06", 3);    // LE General Discoverable, BR/EDR unsupported
 
@@ -181,18 +181,13 @@ std::vector<std::pair<int, Bytes>> Peripheral::poll_rx()
 
 void Peripheral::send(const Bytes &frame, const std::vector<int> &conns)
 {
-    std::set<int> to;
+    uint32_t mask = 0;
     {
         std::lock_guard<std::mutex> g(mu_);
         for (int c : conns)
-            if (inbound_.count(c)) to.insert(c);
+            if (c >= 0 && c < 32 && inbound_.count(c)) mask |= 1u << c;
     }
-    if (to.empty()) return;
-    if (txq_.size() >= kTxqMax) {
-        txq_.erase(txq_.begin());
-        tx_dropped_++;
-    }
-    txq_.push_back({frame, to});
+    if (mask) tx_dropped_ += txq_.push(frame, mask);
 }
 
 size_t Peripheral::txq_size() { return txq_.size(); }
@@ -293,34 +288,45 @@ void Peripheral::service()
     drain_tx();
 }
 
+// The app reads every frame in a notification (but no frame split across
+// two), so each notification carries as many whole queued frames for that
+// connection as fit its MTU, in queue order.
 void Peripheral::drain_tx()
 {
+    uint32_t mask;
     while (!txq_.empty()) {
-        Tx &tx = txq_.front();
-        for (auto it = tx.to.begin(); it != tx.to.end();) {
-            int c = *it;
-            int mtu;
-            {
-                std::lock_guard<std::mutex> g(mu_);
-                if (!inbound_.count(c)) {
-                    it = tx.to.erase(it);
-                    continue;
-                }
-                mtu = mtu_.count(c) ? mtu_[c] : 23;
-            }
-            // A frame larger than the MTU would be truncated, and the app
-            // rejects partial frames: skip it for this connection.
-            if (mtu < static_cast<int>(tx.frame.size()) + 3) {
-                it = tx.to.erase(it);
-                continue;
-            }
-            // Stack buffers short (the phone's link is behind): retry next pass.
-            if (os_msys_num_free() < kMbufReserve) return;
-            struct os_mbuf *om = ble_hs_mbuf_from_flat(tx.frame.data(), tx.frame.size());
-            if (!om || ble_gatts_notify_custom(c, g_tx_handle, om) != 0) return;
-            it = tx.to.erase(it);
+        txq_.front(tx_frame_, mask);
+        if (!mask) {
+            txq_.pop();
+            continue;
         }
-        txq_.erase(txq_.begin());
+        int c = __builtin_ctz(mask);
+        uint32_t bit = 1u << c;
+        size_t room = 0;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            if (inbound_.count(c)) room = (mtu_.count(c) ? mtu_[c] : 23) - 3;
+        }
+        // Gone, or a frame larger than the MTU (it would be truncated, and
+        // the app rejects partial frames): skip this connection.
+        if (tx_frame_.size() > room) {
+            txq_.set_front_mask(mask & ~bit);
+            continue;
+        }
+        // Stack buffers short (the phone's link is behind): retry next pass.
+        if (radio::small_bufs_free() < kMbufReserve) return;
+        tx_packet_.clear();
+        tx_taken_.clear();
+        uint32_t m;
+        for (auto cur = txq_.walk(); tx_taken_.size() < kPackMax && txq_.next(cur, tx_frame_, m);) {
+            if (!(m & bit)) continue;
+            if (tx_packet_.size() + tx_frame_.size() > room) break;
+            tx_packet_ += tx_frame_;
+            tx_taken_.push_back({cur, m});
+        }
+        struct os_mbuf *om = ble_hs_mbuf_from_flat(tx_packet_.data(), tx_packet_.size());
+        if (!om || ble_gatts_notify_custom(c, g_tx_handle, om) != 0) return;
+        for (auto &t : tx_taken_) txq_.set_mask(t.first, t.second & ~bit);
     }
 }
 

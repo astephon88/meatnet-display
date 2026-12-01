@@ -17,7 +17,7 @@ std::string link_name(const Bytes &key, const std::string &kind)
 }
 
 std::string link_stats(uint32_t connects, const std::map<std::string, uint32_t> &drops,
-                       const std::string &params, const std::string &asked)
+                       const std::string &params, const std::string &asked, int waiting)
 {
     cJSON *st = cJSON_CreateObject();
     cJSON_AddNumberToObject(st, "connects", connects);
@@ -25,6 +25,7 @@ std::string link_stats(uint32_t connects, const std::map<std::string, uint32_t> 
     for (auto &kv : drops) cJSON_AddNumberToObject(d, kv.first.c_str(), kv.second);
     cJSON_AddStringToObject(st, "params", params.c_str());
     cJSON_AddStringToObject(st, "asked", asked.c_str());
+    if (waiting >= 0) cJSON_AddNumberToObject(st, "waiting", waiting);
     char *text = cJSON_PrintUnformatted(st);
     cJSON_Delete(st);
     std::string out = text ? text : "";
@@ -99,7 +100,7 @@ void LocalTransport::pump()
         link.mtu_ = rep.mtu;
         link.count_ = rep.count;
         link.info_ = rep.info;
-        link.stats_ = link_stats(rep.connects, rep.drops, rep.params, rep.asked);
+        link.stats_ = link_stats(rep.connects, rep.drops, rep.params, rep.asked, rep.waiting);
         for (auto &rx : rep.rx) {
             auto &q = link.rx_[rx.first];
             q.push_back(std::move(rx.second));

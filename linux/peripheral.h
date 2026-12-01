@@ -92,6 +92,10 @@ private:
     std::vector<std::pair<int, Bytes>> rx_;
     std::deque<Bytes> txq_;
     uint32_t tx_dropped_ = 0;
+    // Notifications go to every subscribed phone at once, so they're packed
+    // to the smallest MTU a phone has reported (20 bytes until one has).
+    std::map<std::string, int> mtus_;           // BlueZ device path -> ATT MTU
+    size_t notify_room_ = 20;
     bool standby_ = false;
 
     std::vector<core::Transport::Advert> adverts_;

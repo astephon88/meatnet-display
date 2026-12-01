@@ -62,6 +62,7 @@ struct Settings {
     // Also push our status/heartbeats/syncs and association to the upstream
     // node (Gauge firmware before late 2026 drops nodes that do this).
     bool upstream_push = true;
+    int push_mask = 63;                 // which kinds (core::PushKind bits)
     int max_conn = 4;
     int linked_scan_duty = 20;          // % of the time scanning while links are up
     int inbound_reserve = 1;            // connections kept free for phones
@@ -82,6 +83,7 @@ struct Settings {
     int supervision_probe_ms = 6000;
     int supervision_node_ms = 20000;
     int peer_latency_max = 0;
+    int node_interval_max_ms = 250;     // cap on a node's interval (0 = as it asks)
     std::string coex = "bt";            // "bt", "balance" or "wifi"
 };
 

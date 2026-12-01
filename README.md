@@ -315,6 +315,20 @@ charging.
   - thermometer-list sync behaviour.
 - Node-to-node features are experimental. Untick *MeatNet node messages* in
   Advanced if they cause trouble with your other devices.
+- **Giant Grill Gauge quirks** (found by testing; not in the MeatNet docs):
+  - Gauge firmware before the late-2026 "MeatNet connection fixes" release
+    drops a node that writes to it unprompted (association, heartbeats,
+    sync lists), and sometimes goes silent for 8–20 s, which drops the
+    link. Untick *Also push to the upstream node* for a Gauge on that
+    firmware.
+  - On the newer firmware it takes everything this device pushes, relays
+    included. An earlier version stalled it with relayed traffic (it stopped
+    acknowledging writes until the link dropped); that went away once the
+    device asked nodes for a shorter connection interval (*Longest interval
+    to grant a node*, 250 ms by default), packed whole frames into each
+    write, stopped sending a node its own heartbeats back, and capped the
+    writes waiting on each link. If a node does stop taking writes, its link
+    is dropped and reopened after 15 s without affecting the others.
 - **The MEATER BLE protocol isn't public.** The MEATER bridge is based on
   observation and on code shared by the ESPHome user community, not on a
   published spec. It may miss details, and a MEATER firmware update could

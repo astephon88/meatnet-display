@@ -14,7 +14,9 @@
 
 #include "cJSON.h"
 #include "esp_app_desc.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_mac.h"
 #include "esp_ota_ops.h"
 #include "esp_random.h"
@@ -24,6 +26,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/task.h"
 #include "nvs_flash.h"
+#include "lwip/priv/tcp_priv.h"
 
 #include "host/ble_hs.h"
 #include "host/util/util.h"
@@ -33,6 +36,7 @@
 #include "battery.h"
 #include "eth.h"
 #include "links.h"
+#include "nimble_bufs.h"
 #include "proto.h"
 #include "radio.h"
 #include "screen.h"
@@ -43,6 +47,7 @@
 #include "peripheral.h"
 #include "power.h"
 #include "readings.h"
+#include "reset_log.h"
 #include "settings.h"
 #include "split.h"
 #include "status.h"
@@ -114,7 +119,10 @@ static int log_hook(const char *fmt, va_list args)
             }
         }
     }
-    if (!skip) g_log.push(line);
+    if (!skip) {
+        g_log.push(line);
+        reset_log::line(line);
+    }
     return serial_out("%s", line);
 }
 
@@ -329,6 +337,43 @@ static NetState net_state()
     return n;
 }
 
+// Heap and the TCP connections holding memory (counted in the lwIP thread).
+struct TcpCount {
+    int established = 0, closing = 0, time_wait = 0, queued_pbufs = 0, unread = 0;
+};
+
+static esp_err_t count_tcp(void *ctx)
+{
+    auto *c = static_cast<TcpCount *>(ctx);
+    for (tcp_pcb *p = tcp_active_pcbs; p; p = p->next) {
+        (p->state == ESTABLISHED ? c->established : c->closing)++;
+        c->queued_pbufs += p->snd_queuelen;
+        if (p->refused_data) c->unread++;
+    }
+    for (tcp_pcb *p = tcp_tw_pcbs; p; p = p->next) c->time_wait++;
+    return ESP_OK;
+}
+
+static cJSON *mem_json()
+{
+    TcpCount t;
+    esp_netif_tcpip_exec(count_tcp, &t);
+    cJSON *m = cJSON_CreateObject();
+    cJSON_AddNumberToObject(m, "free", esp_get_free_heap_size());
+    cJSON_AddNumberToObject(m, "min", esp_get_minimum_free_heap_size());
+    cJSON_AddNumberToObject(m, "largest", heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+    cJSON_AddNumberToObject(m, "txq", periph::Peripheral::get().txq_size());
+    cJSON_AddNumberToObject(m, "link_txq_bytes", radio::Links::get().queued_bytes());
+    cJSON_AddNumberToObject(m, "small_bufs_free", radio::small_bufs_free());
+    cJSON *tc = cJSON_AddObjectToObject(m, "tcp");
+    cJSON_AddNumberToObject(tc, "established", t.established);
+    cJSON_AddNumberToObject(tc, "closing", t.closing);
+    cJSON_AddNumberToObject(tc, "time_wait", t.time_wait);
+    cJSON_AddNumberToObject(tc, "queued_pbufs", t.queued_pbufs);
+    cJSON_AddNumberToObject(tc, "unread", t.unread);
+    return m;
+}
+
 // /api/state for the web page: the Node's (or the field radio's) tables plus
 // this unit's own state.
 static cJSON *state_json()
@@ -363,6 +408,8 @@ static cJSON *state_json()
     cJSON_AddStringToObject(fw, "version", esp_app_get_description()->version);
     cJSON_AddStringToObject(fw, "slot", run ? run->label : "");
     cJSON_AddBoolToObject(fw, "ota", esp_ota_get_next_update_partition(nullptr) != nullptr);
+    cJSON_AddItemToObject(o, "reset", reset_log::to_json());
+    cJSON_AddItemToObject(o, "mem", mem_json());
     cJSON_AddNumberToObject(o, "heap", esp_get_free_heap_size());
     cJSON_AddNumberToObject(o, "uptime", (double)(esp_timer_get_time() / 1000000));
     cJSON_AddStringToObject(o, "display", "GC9A01A 240x240");
@@ -492,7 +539,9 @@ extern "C" void app_main(void)
         err = nvs_flash_init();
     }
     ESP_ERROR_CHECK(err);
+    reset_log::init();
     g_serial_log = esp_log_set_vprintf(log_hook);
+    reset_log::report();
     settings::load();
     g_events = xEventGroupCreate();
 
@@ -537,6 +586,7 @@ extern "C" void app_main(void)
     radio::Radio &r = radio::Radio::get();
     for (int tick = 1;; tick++) {
         vTaskDelay(pdMS_TO_TICKS(1000));
+        reset_log::uptime(esp_timer_get_time() / 1000000);
         bool net = !wifi::ip().empty() || !eth::ip().empty();
         if (g_role == "field" && !g_client && net) split_start();
         if (g_role == "app" && !g_server && g_remote && net) server_start();

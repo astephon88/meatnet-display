@@ -28,6 +28,7 @@ struct LinkReport {
     uint32_t connects = 0;
     std::map<std::string, uint32_t> drops;              // by reason
     std::string params, asked;
+    int waiting = -1;                                   // writes the radio holds (-1: not known)
 };
 
 // A link for the status page.
@@ -41,8 +42,9 @@ struct LinkSummary {
 // A link's key as text: probe serial, node serial or MEATER address.
 std::string link_name(const Bytes &key, const std::string &kind);
 // A link's diagnostics in the shape the page (and the split protocol) use.
+// waiting: writes the radio holds for the link (-1: not known).
 std::string link_stats(uint32_t connects, const std::map<std::string, uint32_t> &drops,
-                       const std::string &params, const std::string &asked);
+                       const std::string &params, const std::string &asked, int waiting = -1);
 
 // Scan tables and outbound links. Must be safe to call from any thread.
 class RadioSource {

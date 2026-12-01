@@ -16,6 +16,7 @@
 #include <utility>
 #include <vector>
 
+#include "frame_ring.h"
 #include "radio_source.h"
 
 struct ble_gap_event;
@@ -72,11 +73,12 @@ private:
     bool standby_ = false;
     int max_conn_ = 4;
     size_t (*outbound_)() = nullptr;
-    struct Tx {
-        Bytes frame;
-        std::set<int> to;
-    };
-    std::vector<Tx> txq_;
+    // Notifications to phones: one fixed block, so a burst can't exhaust the
+    // heap (a full queue of separately allocated frames took ~40 KB).
+    core::FrameRing txq_{12 * 1024};
+    Bytes tx_frame_, tx_packet_;        // a queued frame, the notification being built (reused)
+    std::vector<std::pair<core::FrameRing::Cursor, uint32_t>> tx_taken_;   // frames in tx_packet_
+    static constexpr size_t kPackMax = 16;      // most frames in one notification
     uint32_t tx_dropped_ = 0;
 };
 

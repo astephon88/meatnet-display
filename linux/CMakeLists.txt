@@ -12,3 +12,8 @@ add_custom_command(OUTPUT ${PAGE_CPP}
 add_executable(meatnet main.cpp central.cpp gdbus_util.cpp http.cpp peripheral.cpp ${PAGE_CPP})
 target_link_libraries(meatnet meatnet_core PkgConfig::GIO pthread)
 target_compile_options(meatnet PRIVATE -Wall -Wextra)
+
+# A listen-only node that logs what real MeatNet nodes send (see tools/trace_report.py).
+add_executable(meatnet-trace trace.cpp central.cpp gdbus_util.cpp)
+target_link_libraries(meatnet-trace meatnet_core PkgConfig::GIO pthread)
+target_compile_options(meatnet-trace PRIVATE -Wall -Wextra)

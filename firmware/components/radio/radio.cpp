@@ -1,5 +1,8 @@
 #include "radio.h"
 
+#include "nimble_bufs.h"
+#include "os/os_mempool.h"
+
 #include <cstring>
 
 #include "esp_log.h"
@@ -195,6 +198,21 @@ void Radio::ingest(const struct ble_gap_disc_desc &d)
     if (f.name && f.name_len) s.name.assign(reinterpret_cast<const char *>(f.name), f.name_len);
     s.ticks = now; s.addr_type = d.addr.type; s.addr = addr; s.rssi = d.rssi;
     unlock();
+}
+
+int small_bufs_free()
+{
+    static struct os_mempool *pool = nullptr;
+    if (!pool) {
+        struct os_mempool_info omi;
+        for (struct os_mempool *mp = os_mempool_info_get_next(nullptr, &omi); mp;
+             mp = os_mempool_info_get_next(mp, &omi))
+            if (strcmp(omi.omi_name, "msys_1") == 0) {
+                pool = mp;
+                break;
+            }
+    }
+    return pool ? pool->mp_num_free : os_msys_num_free();
 }
 
 }  // namespace radio
