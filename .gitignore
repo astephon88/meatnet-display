@@ -4,6 +4,7 @@ HANDOFF.md
 CLAUDE.md
 /build/
 /build-sys/
+/firmware/version.txt
 
 # editor swap files
 *.swp

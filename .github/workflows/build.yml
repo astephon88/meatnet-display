@@ -44,6 +44,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.REF }}
+          fetch-depth: 0              # tags, for the version below
+      # ESP-IDF names the app with `git describe`, which fails inside the
+      # container (no safe.directory) and fell back to "1"; it takes
+      # version.txt first when there is one.
+      - name: Firmware version
+        run: git describe --tags --always > firmware/version.txt && cat firmware/version.txt
       # The board's own sdkconfig (git-ignored) isn't needed: settings live in
       # NVS, the build only takes sdkconfig.defaults. One image to flash at 0x0,
       # and the app alone for updates over the network (/api/ota).
